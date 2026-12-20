@@ -2,6 +2,11 @@
   <img src="docs/assets/kiwa.svg" alt="Kiwa · 際（きわ）" width="760">
 </h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
+  <a href="https://github.com/delip/declauded"><img src="https://raw.githubusercontent.com/delip/declauded/main/declauded.svg" alt="declauded"></a>
+</p>
+
 A terminal multiplexer with a workspace sidebar that shows what your AI agents are doing. They report it; Kiwa never reads the screen to guess. No configuration homework.
 
 I built Kiwa because I liked Herdr's workspace sidebar more than I liked paying its CPU bill. Herdr works out what an AI agent is doing by scanning its pane's text on a timer. I wanted a multiplexer that does nothing while my panes are quiet. I'll leave the AI coding controls to tools like Paseo.
@@ -188,3 +193,7 @@ The benchmark downloads pinned Zellij and Herdr releases on its first run. `benc
 Kiwa's main design constraint is [work only in response to events](docs/adr/0002-work-only-on-events.md). An idle pane should not need a babysitter, including one written in Zig.
 
 [Development guide](docs/development.md) covers testing, cross-compilation, CI, and releases. [GLOSSARY.md](GLOSSARY.md) defines the model; [architecture decisions](docs/adr/) explain the implementation choices.
+
+## License
+
+Licensed under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`).
