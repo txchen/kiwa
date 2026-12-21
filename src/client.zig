@@ -29,6 +29,7 @@ const Outcome = struct {
         if (std.mem.startsWith(u8, reason, protocol.version_mismatch)) {
             return .{ .message = reason, .hint = restart_hint, .code = 1 };
         }
+        if (std.mem.eql(u8, reason, server.restore_failed)) return .{ .message = reason, .code = 1 };
         return .{ .message = reason, .code = 0 };
     }
 };
@@ -104,7 +105,7 @@ pub fn attach(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, paths
 /// the wait; a signal asks the server to detach first.
 fn session(gpa: std.mem.Allocator, sock: sys.fd_t, poller: *sys.Poller, term: *Terminal, decoder: *protocol.Decoder) !Outcome {
     var cwd_buf: [sys.PATH_MAX]u8 = undefined;
-    const cwd: []const u8 = if (libc.getcwd(&cwd_buf, cwd_buf.len)) |p| std.mem.sliceTo(p, 0) else "/";
+    const cwd: []const u8 = if (libc.getcwd(&cwd_buf, cwd_buf.len)) |p| std.mem.sliceTo(p, 0) else "";
     var frame: std.ArrayList(u8) = .empty;
     defer frame.deinit(gpa);
     try protocol.append(gpa, &frame, .{ .hello = .{ .version = protocol.version, .size = try termSize(), .cwd = cwd } });
@@ -245,6 +246,32 @@ const kill_timeout_ms = 5000;
 
 /// Prints the server's text answer to `request`: the session's workspaces
 /// and tabs for `list`, the debug counters for `stats`.
+pub fn control(gpa: std.mem.Allocator, paths: paths_mod.Paths, request: protocol.Request) !u8 {
+    sys.ignoreSignal(.PIPE, true);
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(gpa);
+    try protocol.append(gpa, &frame, .{ .control = .{ .version = protocol.version, .request = request } });
+    _ = try protocol.frameLen(frame.items);
+    const sock = try connectServer(paths) orelse return 1;
+    defer sys.close(sock);
+    try sys.writeAll(sock, frame.items);
+    var decoder: protocol.Decoder = .{};
+    defer decoder.deinit(gpa);
+    switch (try readAnswer(gpa, sock, &decoder)) {
+        .ok => |data| {
+            try sys.writeAll(1, data);
+            return 0;
+        },
+        .failure => |f| {
+            try printErr("kiwa: ");
+            try printErr(f.message);
+            try printErr("\n");
+            return @backingInt(f.code);
+        },
+        else => return error.UnexpectedMessage,
+    }
+}
+
 pub fn print(gpa: std.mem.Allocator, paths: paths_mod.Paths, request: protocol.Message) !u8 {
     const sock = try connectServer(paths) orelse return 1;
     defer sys.close(sock);
@@ -254,32 +281,48 @@ pub fn print(gpa: std.mem.Allocator, paths: paths_mod.Paths, request: protocol.M
     try sys.writeAll(sock, w.buffered());
     var decoder: protocol.Decoder = .{};
     defer decoder.deinit(gpa);
+    const message = readAnswer(gpa, sock, &decoder) catch |e| switch (e) {
+        error.EndOfStream, error.ConnectionReset => {
+            try printErr(if (request == .reload_config)
+                "kiwa: server did not answer reload-config; it may need upgrading\n"
+            else
+                "kiwa: server disconnected before answering\n");
+            return 1;
+        },
+        else => return e,
+    };
+    if (message != .text) return error.UnexpectedMessage;
+    const answer = message.text;
+    if (request == .reload_config and std.mem.startsWith(u8, answer, "error:")) {
+        try sys.writeAll(2, answer);
+        return 2;
+    }
+    try sys.writeAll(1, answer);
+    return 0;
+}
+
+fn readAnswer(gpa: std.mem.Allocator, sock: sys.fd_t, decoder: *protocol.Decoder) !protocol.Message {
     var buf: [64 * 1024]u8 = undefined;
-    var answered = false;
     while (true) {
-        const n = sys.read(sock, &buf) catch |e| switch (e) {
-            error.ConnectionReset => 0,
-            else => return e,
-        };
-        if (n == 0) {
-            if (request == .reload_config and !answered) {
-                try printErr("kiwa: server did not answer reload-config; it may need upgrading\n");
-                return 1;
-            }
-            return 0;
-        }
+        const n = try sys.read(sock, &buf);
+        if (n == 0) return error.EndOfStream;
         try decoder.feed(gpa, buf[0..n]);
-        while (try decoder.next()) |m| switch (m) {
-            .text => |text| {
-                answered = true;
-                if (request == .reload_config and std.mem.startsWith(u8, text, "error:")) {
-                    try sys.writeAll(2, text);
-                    return 2;
-                }
-                try sys.writeAll(1, text);
-            },
-            else => return error.UnexpectedMessage,
-        };
+        if (try decoder.next()) |m| return m;
+    }
+}
+
+test "a one-shot request fails if the server closes before the complete text frame" {
+    var frame: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&frame);
+    try protocol.encode(&w, .{ .text = "ok" });
+    for ([_]usize{ 0, w.end - 1 }) |len| {
+        const pipe = try sys.pipe();
+        defer sys.close(pipe[0]);
+        try sys.writeAll(pipe[1], frame[0..len]);
+        sys.close(pipe[1]);
+        var decoder: protocol.Decoder = .{};
+        defer decoder.deinit(testing.allocator);
+        try testing.expectError(error.EndOfStream, readAnswer(testing.allocator, pipe[0], &decoder));
     }
 }
 

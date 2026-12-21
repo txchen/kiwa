@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const paths = @import("paths.zig");
+const cli = @import("cli.zig");
 const client = @import("client.zig");
 const server = @import("server.zig");
 const config = @import("config.zig");
@@ -13,82 +14,76 @@ pub const std_options: std.Options = .{
     .log_level = if (builtin.mode == .debug) .debug else .err,
 };
 
-const usage =
-    "usage: kiwa [ls | kill-server | reload-config | --version | --help]\n" ++
-    "       kiwa config [path | guide | check | bindings]\n" ++
-    "       kiwa --remote <ssh-destination>\n\n" ++
-    "Configuration: $XDG_CONFIG_HOME/kiwa/config.toml or ~/.config/kiwa/config.toml\n" ++
-    "For humans and agents: read `kiwa config guide`, edit the file, run\n" ++
-    "`kiwa config check`, then `kiwa reload-config` to apply without restarting panes.\n";
-
 pub fn main(init: std.process.Init) !u8 {
-    var args = init.minimal.args.iterate();
-    _ = args.next();
-    const cmd = args.next() orelse "";
-    const sub = args.next();
-    const takes_sub = std.mem.eql(u8, cmd, "config") or std.mem.eql(u8, cmd, "--remote");
-    if (args.next() != null or (sub != null and !takes_sub)) return fail(usage);
-    if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
-        try sys.writeAll(1, usage);
+    const arena = init.arena.allocator();
+    const args = (try init.minimal.args.toSlice(arena))[1..];
+    const action = cli.parse(arena, args) catch |e| {
+        const status: u8 = switch (e) {
+            error.MissingTarget, error.NoCurrentDirectory, error.ReadFailed, error.OutOfMemory => 1,
+            else => 2,
+        };
+        try sys.writeAll(2, try arena.print("kiwa: {t}; see kiwa --help\n", .{e}));
+        return status;
+    };
+    if (action == .help) {
+        try sys.writeAll(1, action.help);
         return 0;
     }
-    if (std.mem.eql(u8, cmd, "config")) {
-        const op = sub orelse return fail(usage);
-        if (std.mem.eql(u8, op, "guide")) {
+    if (action == .config) {
+        const op = action.config;
+        if (op == .guide) {
             try sys.writeAll(1, config.guide);
             return 0;
         }
-        const name = try config.path(init.arena.allocator(), init.environ_map);
-        if (std.mem.eql(u8, op, "path")) {
+        const name = try config.path(arena, init.environ_map);
+        if (op == .path) {
             try sys.writeAll(1, name);
             try sys.writeAll(1, "\n");
             return 0;
         }
-        if (!std.mem.eql(u8, op, "check") and !std.mem.eql(u8, op, "bindings")) return fail(usage);
         var line: usize = 0;
         const cfg = config.load(init.gpa, init.io, name, &line) catch |e| {
-            return fail(try init.arena.allocator().print("{s}:{d}: {t}\n", .{ name, line, e }));
+            return fail(try arena.print("{s}:{d}: {t}\n", .{ name, line, e }));
         };
-        if (std.mem.eql(u8, op, "check")) {
+        if (op == .check) {
             try sys.writeAll(1, "Configuration valid (missing file uses built-in defaults).\n");
             return 0;
         }
         var list: prefix.HelpList = .{};
         list.build(&cfg.keys);
         for (list.rows[0..list.len]) |row| {
-            try sys.writeAll(1, try init.arena.allocator().print("{s} = {s}\n", .{ row.keys, row.text }));
+            try sys.writeAll(1, try arena.print("{s} = {s}\n", .{ row.keys, row.text }));
         }
         return 0;
     }
 
-    if (std.mem.eql(u8, cmd, "--remote")) {
-        const destination = sub orelse return fail(usage);
-        // No SSH destination starts with a dash; this is a mistyped option.
-        if (destination.len == 0 or destination[0] == '-') return fail("kiwa: --remote needs an SSH destination\n");
-        return client.remote(init.gpa, init.environ_map, destination);
-    }
-    if (std.mem.eql(u8, cmd, "--version")) {
+    if (action == .remote) return client.remote(init.gpa, init.environ_map, action.remote);
+    if (action == .version) {
         try sys.writeAll(1, "kiwa " ++ build_options.version ++ " (ghostty " ++ build_options.ghostty_commit ++ ")\n");
         return 0;
     }
-    const resolved = paths.resolve(init.arena.allocator(), .fromMap(init.environ_map)) catch |e| switch (e) {
+    const resolved = paths.resolve(arena, .fromMap(init.environ_map)) catch |e| switch (e) {
         error.NoHome => return fail("kiwa: set HOME or KIWA_STATE_DIR\n"),
         error.RelativePath => return fail("kiwa: HOME, KIWA_SOCKET, and KIWA_STATE_DIR must be absolute paths\n"),
         else => return e,
     };
-    if (cmd.len == 0) {
-        const name = try config.path(init.arena.allocator(), init.environ_map);
-        config.ensure(init.gpa, init.io, name) catch |e| return fail(try init.arena.allocator().print("kiwa: creating {s}: {t}\n", .{ name, e }));
+    if (action == .control) return client.control(init.gpa, resolved, action.control) catch |e| {
+        try sys.writeAll(2, try arena.print("kiwa: control request failed ({t}); check server version\n", .{e}));
+        return 1;
+    };
+    if (action == .attach) {
+        const name = try config.path(arena, init.environ_map);
+        config.ensure(init.gpa, init.io, name) catch |e| return fail(try arena.print("kiwa: creating {s}: {t}\n", .{ name, e }));
         var line: usize = 0;
-        _ = config.load(init.gpa, init.io, name, &line) catch |e| return fail(try init.arena.allocator().print("{s}:{d}: {t}\n", .{ name, line, e }));
+        _ = config.load(init.gpa, init.io, name, &line) catch |e| return fail(try arena.print("{s}:{d}: {t}\n", .{ name, line, e }));
         return client.attach(init.gpa, init.environ_map, resolved);
     }
-    if (std.mem.eql(u8, cmd, "__server")) return server.run(init.gpa, init.io, init.environ_map, resolved);
-    if (std.mem.eql(u8, cmd, "kill-server")) return client.killServer(resolved);
-    if (std.mem.eql(u8, cmd, "reload-config")) return client.print(init.gpa, resolved, .reload_config);
-    if (std.mem.eql(u8, cmd, "ls")) return client.print(init.gpa, resolved, .list);
-    if (std.mem.eql(u8, cmd, "__stats")) return client.print(init.gpa, resolved, .stats);
-    return fail(usage);
+    return switch (action) {
+        .server => server.run(init.gpa, init.io, init.environ_map, resolved),
+        .kill_server => client.killServer(resolved),
+        .print => |message| client.print(init.gpa, resolved, message),
+        else => unreachable,
+    };
 }
 
 fn fail(message: []const u8) u8 {
@@ -97,6 +92,7 @@ fn fail(message: []const u8) u8 {
 }
 
 test {
+    _ = @import("cli.zig");
     _ = @import("config.zig");
     _ = @import("paths.zig");
     _ = @import("sys.zig");

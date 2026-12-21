@@ -10,9 +10,9 @@
 const std = @import("std");
 
 /// `protocol_skew` is nonzero only in the e2e step's skewed build.
-pub const version: u16 = 4 + @import("build_options").protocol_skew;
+pub const version: u16 = 5 + @import("build_options").protocol_skew;
 /// Wyhash of `sample`'s encoding.
-const encoding_hash: u64 = 0xbb762eb5436ebb27;
+const encoding_hash: u64 = 0x3d309d2bead60eee;
 
 /// A frame larger than this is a protocol error, not a big message.
 pub const max_frame_len: u32 = 16 * 1024 * 1024;
@@ -20,7 +20,26 @@ pub const header_len = 5;
 
 /// Values are never reused, so that an old peer cannot mistake a new
 /// message for another one. 4 was `kill`.
-pub const Tag = enum(u8) { hello = 1, resize = 2, detach = 3, list = 5, stats = 6, text = 7, reload_config = 8, _ };
+pub const Tag = enum(u8) {
+    hello = 1,
+    resize = 2,
+    detach = 3,
+    list = 5,
+    stats = 6,
+    text = 7,
+    reload_config = 8,
+    panes = 9,
+    send_text = 10,
+    send_key = 11,
+    capture = 12,
+    new_workspace = 13,
+    new_tab = 14,
+    split = 15,
+    kill_pane = 16,
+    ok = 17,
+    failure = 18,
+    _,
+};
 
 /// How the reason of a server's detach for a hello of another version
 /// starts. Frozen with the handshake.
@@ -30,6 +49,95 @@ pub const Size = struct { cols: u16, rows: u16 };
 
 /// Sent with the client's outer terminal attached as `SCM_RIGHTS`.
 pub const Hello = struct { version: u16, size: Size, cwd: []const u8 };
+
+pub const Send = struct { pane: u32, data: []const u8 };
+pub const Create = struct {
+    target: u32 = 0,
+    focus: bool = false,
+    down: bool = false,
+    name: []const u8 = "",
+    cwd: []const u8 = "",
+    /// NUL-terminated arguments, including argv[0]. Empty starts a shell.
+    argv: []const u8 = "",
+};
+
+pub const Request = union(enum) {
+    panes,
+    send_text: Send,
+    send_key: Send,
+    capture: struct { pane: u32, lines: u32 = 0 },
+    new_workspace: Create,
+    new_tab: Create,
+    split: Create,
+    kill_pane: u32,
+
+    fn payloadLen(r: Request) usize {
+        return switch (r) {
+            .panes => 0,
+            .send_text, .send_key => |v| 4 + v.data.len,
+            .capture => 8,
+            .new_workspace, .new_tab, .split => |v| 7 + v.name.len + v.cwd.len + v.argv.len,
+            .kill_pane => 4,
+        };
+    }
+
+    fn write(r: Request, w: *std.Io.Writer) !void {
+        switch (r) {
+            .panes => {},
+            .send_text, .send_key => |v| {
+                try w.writeInt(u32, v.pane, .little);
+                try w.writeAll(v.data);
+            },
+            .capture => |v| {
+                try w.writeInt(u32, v.pane, .little);
+                try w.writeInt(u32, v.lines, .little);
+            },
+            .new_workspace, .new_tab, .split => |v| {
+                try w.writeInt(u32, v.target, .little);
+                try w.writeByte(@as(u8, @intFromBool(v.focus)) | (@as(u8, @intFromBool(v.down)) << 1));
+                try w.writeAll(v.name);
+                try w.writeByte(0);
+                try w.writeAll(v.cwd);
+                try w.writeByte(0);
+                try w.writeAll(v.argv);
+            },
+            .kill_pane => |id| try w.writeInt(u32, id, .little),
+        }
+    }
+
+    fn parsePayload(tag: Tag, b: []const u8) DecodeError!Request {
+        if (tag == .panes) return if (b.len == 0) .panes else error.Malformed;
+        if (b.len < 4) return error.Malformed;
+        const id = std.mem.readInt(u32, b[0..4], .little);
+        return switch (tag) {
+            .send_text => .{ .send_text = .{ .pane = id, .data = b[4..] } },
+            .send_key => .{ .send_key = .{ .pane = id, .data = b[4..] } },
+            .capture => if (b.len == 8) .{ .capture = .{ .pane = id, .lines = std.mem.readInt(u32, b[4..8], .little) } } else error.Malformed,
+            .kill_pane => if (b.len == 4) .{ .kill_pane = id } else error.Malformed,
+            inline .new_workspace, .new_tab, .split => |kind| blk: {
+                if (b.len < 7 or b[4] > 3 or (kind != .split and b[4] > 1)) return error.Malformed;
+                var fields = std.mem.splitScalar(u8, b[5..], 0);
+                const name = fields.first();
+                const cwd = fields.next() orelse return error.Malformed;
+                if (fields.index == null or (kind == .split and name.len != 0)) return error.Malformed;
+                if (cwd.len != 0 and cwd[0] != '/') return error.Malformed;
+                const argv = fields.rest();
+                if (argv.len > 0 and (argv[0] == 0 or argv[argv.len - 1] != 0)) return error.Malformed;
+                break :blk @unionInit(Request, @tagName(kind), .{
+                    .target = id,
+                    .focus = b[4] & 1 != 0,
+                    .down = b[4] & 2 != 0,
+                    .name = name,
+                    .cwd = cwd,
+                    .argv = argv,
+                });
+            },
+            else => unreachable,
+        };
+    }
+};
+
+pub const FailureCode = enum(u8) { operational = 1, invalid = 2 };
 
 pub const Message = union(enum) {
     hello: Hello,
@@ -43,12 +151,17 @@ pub const Message = union(enum) {
     stats,
     reload_config,
     text: []const u8,
+    control: struct { version: u16, request: Request },
+    ok: []const u8,
+    failure: struct { code: FailureCode, message: []const u8 },
 };
 
 pub fn encode(w: *std.Io.Writer, msg: Message) std.Io.Writer.Error!void {
     const payload_len: usize = switch (msg) {
         .hello => |h| 6 + h.cwd.len,
-        .detach, .text => |b| b.len,
+        .detach, .text, .ok => |b| b.len,
+        .failure => |f| 1 + f.message.len,
+        .control => |c| 2 + c.request.payloadLen(),
         .resize => 4,
         .list, .stats, .reload_config => 0,
     };
@@ -61,6 +174,11 @@ pub fn encode(w: *std.Io.Writer, msg: Message) std.Io.Writer.Error!void {
         .stats => .stats,
         .reload_config => .reload_config,
         .text => .text,
+        .ok => .ok,
+        .failure => .failure,
+        .control => |c| switch (c.request) {
+            inline else => |_, tag| @field(Tag, @tagName(tag)),
+        },
     })));
     switch (msg) {
         .hello => |h| {
@@ -68,7 +186,15 @@ pub fn encode(w: *std.Io.Writer, msg: Message) std.Io.Writer.Error!void {
             try writeSize(w, h.size);
             try w.writeAll(h.cwd);
         },
-        .detach, .text => |b| try w.writeAll(b),
+        .detach, .text, .ok => |b| try w.writeAll(b),
+        .failure => |f| {
+            try w.writeByte(@backingInt(f.code));
+            try w.writeAll(f.message);
+        },
+        .control => |c| {
+            try w.writeInt(u16, c.version, .little);
+            try c.request.write(w);
+        },
         .resize => |s| try writeSize(w, s),
         .list, .stats, .reload_config => {},
     }
@@ -101,7 +227,8 @@ pub fn frameLen(bytes: []const u8) DecodeError!?usize {
 pub fn parse(frame: []const u8) DecodeError!Message {
     const body = frame[4..];
     const payload = body[1..];
-    return switch (@as(Tag, @fromBackingInt(@intCast(body[0])))) {
+    const tag: Tag = @fromBackingInt(body[0]);
+    return switch (tag) {
         .hello => blk: {
             if (payload.len < 6) return error.Malformed;
             break :blk .{ .hello = .{
@@ -119,6 +246,13 @@ pub fn parse(frame: []const u8) DecodeError!Message {
         .stats => .stats,
         .reload_config => .reload_config,
         .text => .{ .text = payload },
+        .ok => .{ .ok = payload },
+        .failure => if (payload.len < 2 or (payload[0] != 1 and payload[0] != 2)) error.Malformed else .{
+            .failure = .{ .code = @fromBackingInt(payload[0]), .message = payload[1..] },
+        },
+        .panes, .send_text, .send_key, .capture, .new_workspace, .new_tab, .split, .kill_pane => if (payload.len < 2) error.Malformed else .{
+            .control = .{ .version = std.mem.readInt(u16, payload[0..2], .little), .request = try Request.parsePayload(tag, payload[2..]) },
+        },
         _ => error.UnknownTag,
     };
 }
@@ -168,22 +302,10 @@ fn encodeAll(gpa: std.mem.Allocator, msgs: []const Message) ![]u8 {
 }
 
 fn expectMessage(expected: Message, actual: Message) !void {
-    try testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
-    switch (expected) {
-        .hello => |h| {
-            try testing.expectEqual(h.version, actual.hello.version);
-            try testing.expectEqual(h.size, actual.hello.size);
-            try testing.expectEqualStrings(h.cwd, actual.hello.cwd);
-        },
-        .detach => |b| try testing.expectEqualStrings(b, actual.detach),
-        .text => |b| try testing.expectEqualStrings(b, actual.text),
-        .resize => |s| try testing.expectEqual(s, actual.resize),
-        .list, .stats, .reload_config => {},
-    }
+    try testing.expectEqualDeep(expected, actual);
 }
 
-/// The hello carries a literal version, not `version`, so that the hash
-/// pins the encoding alone.
+/// Literal versions pin the encoding independently of the running version.
 const sample = [_]Message{
     .{ .hello = .{ .version = 0x0102, .size = .{ .cols = 80, .rows = 24 }, .cwd = "/home/u/src" } },
     .{ .resize = .{ .cols = 90, .rows = 30 } },
@@ -193,9 +315,25 @@ const sample = [_]Message{
     .reload_config,
     .{ .text = "main\n  1 sh\n" },
     .{ .detach = "" },
+    .{ .control = .{ .version = 5, .request = .panes } },
+    .{ .control = .{ .version = 5, .request = .{ .send_text = .{ .pane = 7, .data = "a\x00b\n" } } } },
+    .{ .control = .{ .version = 5, .request = .{ .send_key = .{ .pane = 7, .data = "ctrl+a" } } } },
+    .{ .control = .{ .version = 5, .request = .{ .capture = .{ .pane = 7, .lines = 1025 } } } },
+    .{ .control = .{ .version = 5, .request = .{ .new_workspace = .{ .name = "docs", .cwd = "/tmp" } } } },
+    .{ .control = .{ .version = 5, .request = .{ .new_tab = .{ .target = 1, .argv = "echo\x00\x00" } } } },
+    .{ .control = .{ .version = 5, .request = .{ .split = .{ .target = 3, .down = true, .focus = true } } } },
+    .{ .control = .{ .version = 5, .request = .{ .kill_pane = 8 } } },
+    .{ .ok = "" },
+    .{ .ok = "9\n" },
+    .{ .failure = .{ .code = .operational, .message = "PaneNotFound" } },
 };
 
 test "the sample has every message type" {
+    inline for (@typeInfo(Request).@"union".field_names) |name| {
+        for (sample) |m| {
+            if (m == .control and std.mem.eql(u8, @tagName(m.control.request), name)) break;
+        } else return error.RequestMissingFromSample;
+    }
     inline for (@typeInfo(Message).@"union".field_names) |name| {
         for (sample) |m| {
             if (std.mem.eql(u8, @tagName(m), name)) break;
@@ -247,7 +385,12 @@ test "wire format is length, tag, payload" {
 
 test "oversized, empty, unknown, and short frames are errors" {
     try testing.expectError(error.FrameTooLarge, frameLen(&.{ 0xff, 0xff, 0xff, 0xff }));
+    try testing.expectError(error.Malformed, parse(&.{ 2, 0, 0, 0, @backingInt(Tag.panes), 5 }));
+    try testing.expectError(error.Malformed, parse(&.{ 3, 0, 0, 0, @backingInt(Tag.failure), 0, 'x' }));
+    try testing.expectError(error.Malformed, Request.parsePayload(.capture, &.{ 1, 0, 0, 0 }));
+    try testing.expectError(error.Malformed, Request.parsePayload(.split, &.{ 1, 0, 0, 0, 0, 0, 0, 'x' }));
     try testing.expectError(error.EmptyFrame, frameLen(&.{ 0, 0, 0, 0 }));
+    try testing.expectError(error.UnknownTag, parse(&.{ 1, 0, 0, 0, 4 }));
     try testing.expectError(error.UnknownTag, parse(&.{ 1, 0, 0, 0, 99 }));
     try testing.expectError(error.Malformed, parse(&.{ 3, 0, 0, 0, @backingInt(Tag.resize), 1, 2 }));
     try testing.expectError(error.Malformed, parse(&.{ 2, 0, 0, 0, @backingInt(Tag.hello), 1 }));

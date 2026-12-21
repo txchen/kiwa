@@ -83,7 +83,7 @@ pub const View = struct {
     directory: []const u8 = "",
     home: []const u8 = "",
     pane_count: usize = 0,
-    notice: bool = false,
+    notice: ?[]const u8 = null,
     /// The user's toggle; narrow frames collapse the sidebar regardless.
     collapsed: bool = false,
     sidebar_width: u16 = sidebar_cols,
@@ -99,7 +99,7 @@ pub const View = struct {
     /// the panes own the bottom row.
     pub fn showsBar(v: View) bool {
         return switch (v.mode) {
-            .normal, .help => v.notice,
+            .normal, .help => v.notice != null,
             else => true,
         };
     }
@@ -223,8 +223,8 @@ pub fn drawBar(f: *Frame, v: View) void {
     if (!v.showsBar()) return;
     const footer = f.rowMut(f.rows - 1)[g.sidebar..];
     switch (v.mode) {
-        .normal, .help => if (v.notice) {
-            _ = put(footer, 1, "Configuration reloaded", plain);
+        .normal, .help => if (v.notice) |message| {
+            _ = put(footer, 1, message, plain);
         },
         .copy => |failed| drawModeBar(footer, " COPY ", if (failed) "copy failed: shorten selection or retry" else "h j k l move  v select  y copy  esc back", &v.styles),
         .prefix => drawModeBar(footer, " PREFIX ", if (v.custom_keys) "custom keys: kiwa config bindings" else "c tab  \\ vsplit  - hsplit  [ copy mode  ? help", &v.styles),

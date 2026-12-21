@@ -190,7 +190,7 @@ pub const Event = union(enum) {
     unknown: []const u8,
 };
 
-const paste_end = "\x1b[201~";
+pub const paste_end = "\x1b[201~";
 
 pub const default_paste_limit = 8 * 1024 * 1024;
 
@@ -241,13 +241,15 @@ pub const Decoder = struct {
                     // Only a chunk that went out leaves the buffer this full.
                     if (d.paste.items.len >= d.paste_limit) d.paste.clearRetainingCapacity();
                     const first = !state.chunked;
-                    if (std.mem.indexOf(u8, rest, paste_end)) |end| {
+                    const room = d.paste_limit - d.paste.items.len;
+                    const window = rest[0..@min(rest.len, room + paste_end.len)];
+                    if (std.mem.indexOf(u8, window, paste_end)) |end| {
                         try d.paste.appendSlice(gpa, rest[0..end]);
                         d.pos += end + paste_end.len;
                         d.mode = .keys;
                         return .{ .paste = .{ .data = d.paste.items, .first = first } };
                     }
-                    const take = rest.len - partialSuffix(rest, paste_end);
+                    const take = @min(room, window.len - partialSuffix(window, paste_end));
                     try d.paste.appendSlice(gpa, rest[0..take]);
                     d.pos += take;
                     if (d.paste.items.len < d.paste_limit) return null;
@@ -796,6 +798,7 @@ test "a paste past the limit arrives in chunks without growing the buffer" {
         try d.feed(testing.allocator, chunk);
         while (try d.next(testing.allocator)) |ev| switch (ev) {
             .paste => |p| {
+                try testing.expect(p.data.len <= d.paste_limit);
                 try got.appendSlice(testing.allocator, p.data);
                 try marks.append(testing.allocator, .{ p.first, p.last });
             },
@@ -806,10 +809,10 @@ test "a paste past the limit arrives in chunks without growing the buffer" {
     try testing.expectEqual(10002, got.items.len);
     try testing.expect(std.mem.endsWith(u8, got.items, "ijxy"));
     try testing.expect(d.paste.capacity < 1000);
-    try testing.expectEqual(1001, marks.items.len);
+    try testing.expectEqual(1251, marks.items.len);
     try testing.expectEqual([2]bool{ true, false }, marks.items[0]);
-    for (marks.items[1..1000]) |m| try testing.expectEqual([2]bool{ false, false }, m);
-    try testing.expectEqual([2]bool{ false, true }, marks.items[1000]);
+    for (marks.items[1 .. marks.items.len - 1]) |m| try testing.expectEqual([2]bool{ false, false }, m);
+    try testing.expectEqual([2]bool{ false, true }, marks.items[marks.items.len - 1]);
 }
 
 test "an unfinished paste waits without a deadline" {

@@ -1184,13 +1184,143 @@ fn scrollingCostsBytesPerLineWithoutMargins(ctx: *Ctx) !void {
     return scrollingCostsBytesPerLine(ctx, false);
 }
 
+const PaneInfo = struct {
+    workspace_id: u32,
+    workspace: []const u8,
+    tab_id: u32,
+    tab: []const u8,
+    pane_id: u32,
+    active: bool,
+    focused: bool,
+    cwd: ?[]const u8,
+    program: ?[]const u8,
+    state: ?[]const u8,
+    kind: ?[]const u8,
+    app: ?[]const u8,
+};
+
+fn paneList(ctx: *Ctx, arena: std.mem.Allocator) ![]PaneInfo {
+    const data = try ctx.output("panes");
+    defer ctx.gpa.free(data);
+    var rows: std.ArrayList(PaneInfo) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        try rows.append(arena, try std.json.parseFromSliceLeaky(PaneInfo, arena, line, .{ .allocate = .alloc_always }));
+    }
+    return rows.items;
+}
+
+fn paneArg(arena: std.mem.Allocator, id: u32) ![:0]const u8 {
+    return std.fmt.allocPrintSentinel(arena, "{d}", .{id}, 0);
+}
+
+fn cliInput(ctx: *Ctx) !void {
+    var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = try attachedWithPrompt(ctx);
+    try report(o, "state=blocked:kind=permission:app=worker");
+    try o.waitText(" ! 1 worker");
+    const rows = try paneList(ctx, a);
+    try expect(rows.len == 1 and rows[0].focused and rows[0].active, "discover the focused pane");
+    const p = rows[0];
+    try expect(std.mem.eql(u8, p.state.?, "blocked") and std.mem.eql(u8, p.kind.?, "permission") and std.mem.eql(u8, p.app.?, "worker"), "the pane reports OSC 7501 status");
+    const id = try paneArg(a, p.pane_id);
+    const text = "test \"$KIWA_SOCKET\" = \"$KIWA\" && echo ids=$KIWA_WORKSPACE:$KIWA_TAB:$KIWA_PANE";
+    const sent = try ctx.capture(&.{ ctx.kiwa, "send-text", id, text, null });
+    defer ctx.gpa.free(sent);
+    try expect(sent.len == 0, "send-text is silent");
+    try o.waitText("ids=");
+    const want = try a.print("ids={d}:{d}:{d}", .{ p.workspace_id, p.tab_id, p.pane_id });
+    try expect(!try o.hasLine(want), "paste does not submit the line");
+    const missing = try ctx.exec(&.{ ctx.kiwa, "send-key", "4294967295", "enter", null }, .both);
+    defer ctx.gpa.free(missing.output);
+    try expect(missing.code == 1 and try ctx.run("kill-pane") == 1, "unknown and omitted targets fail closed");
+    const key = try ctx.capture(&.{ ctx.kiwa, "send-key", id, "enter", null });
+    defer ctx.gpa.free(key);
+    try expect(key.len == 0, "send-key is silent");
+    try o.waitLine(want);
+    try o.send("stty -echo; echo ready-for-stdin; cat\r");
+    try o.waitLine("ready-for-stdin");
+    const script = try std.fmt.allocPrintSentinel(a, "printf 'stdin-ok\\n' | \"$1\" send-text {s} --stdin", .{id}, 0);
+    ctx.gpa.free(try ctx.capture(&.{ "/bin/sh", "-c", script, "sh", ctx.kiwa, null }));
+    try o.waitLine("stdin-ok");
+    const result = try ctx.capture(&.{ ctx.kiwa, "capture", id, "-n", "100", null });
+    defer ctx.gpa.free(result);
+    try expect(std.mem.indexOf(u8, result, want) != null and std.mem.indexOf(u8, result, "\nstdin-ok\n") != null, "capture includes pane output and stdin kept its newline");
+}
+
+fn cliDetached(ctx: *Ctx) !void {
+    var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = try attachedWithPrompt(ctx);
+    try prefixed(o, "q");
+    try expect(try o.waitExit() == 0, "detached before control");
+    ctx.gpa.free(try ctx.sh("mkdir project"));
+    const first = try ctx.capture(&.{ ctx.kiwa, "new-workspace", "-n", "background", "-c", "project", null });
+    defer ctx.gpa.free(first);
+    const initial = try paneList(ctx, a);
+    try expect(initial.len == 2 and initial[0].focused and !initial[1].active, "new workspace stays in the background");
+    const ws = initial[1];
+    try expect(std.mem.eql(u8, first, try a.print("{d}\n", .{ws.pane_id})) and std.mem.eql(u8, ws.workspace, "background"), "workspace creation returns only its pane ID");
+    const dir = try a.print("{s}/project", .{ctx.dir});
+    try expect(std.mem.eql(u8, ws.cwd.?, dir), "relative -c uses the caller's directory");
+    const tab = try ctx.capture(&.{ ctx.kiwa, "new-tab", try paneArg(a, ws.workspace_id), "-n", "task", "--", "cat", null });
+    defer ctx.gpa.free(tab);
+    const bg = try paneList(ctx, a);
+    try expect(bg.len == 3 and bg[0].focused and !bg[2].active and std.mem.eql(u8, bg[2].tab, "task"), "new-tab targets the inactive workspace without switching to it");
+    try expect(std.mem.eql(u8, tab, try a.print("{d}\n", .{bg[2].pane_id})) and std.mem.eql(u8, bg[2].cwd.?, dir), "new-tab inherits the workspace directory");
+    const id = try paneArg(a, bg[2].pane_id);
+    const split = try ctx.capture(&.{ ctx.kiwa, "split", id, "down", "-c", ".", "--focus", "--", "cat", null });
+    defer ctx.gpa.free(split);
+    const after = try paneList(ctx, a);
+    try expect(after.len == 4 and !after[0].active and after[2].active and after[3].focused and after[2].tab_id == after[3].tab_id, "split --focus reveals both panes in the target tab");
+    try expect(std.mem.eql(u8, split, try a.print("{d}\n", .{after[3].pane_id})) and std.mem.eql(u8, after[3].cwd.?, ctx.dir) and std.mem.eql(u8, after[3].program.?, "cat"), "split executes argv directly using server PATH and -c");
+    const killed = try ctx.capture(&.{ ctx.kiwa, "kill-pane", id, null });
+    defer ctx.gpa.free(killed);
+    const remaining = try paneList(ctx, a);
+    try expect(killed.len == 0 and remaining.len == 3 and remaining[2].focused, "silent kill collapses the layout and preserves focus");
+}
+
+fn cliFailures(ctx: *Ctx) !void {
+    try expect(try ctx.run("panes") == 1 and !ctx.socketExists(), "discovery never starts a server");
+    const o = try attachedWithPrompt(ctx);
+    const server_pid = (try ctx.serverPid()).?;
+    var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const initial = (try paneList(ctx, a))[0];
+    const id = try paneArg(a, initial.pane_id);
+    const bad_dir = try ctx.exec(&.{ ctx.kiwa, "new-workspace", "-c", "missing", "--focus", null }, .both);
+    defer ctx.gpa.free(bad_dir.output);
+    try expect(bad_dir.code == 1, "failed chdir is reported");
+    const bad_cmd = try ctx.exec(&.{ ctx.kiwa, "split", id, "right", "--focus", "--", "kiwa-no-such-program", null }, .both);
+    defer ctx.gpa.free(bad_cmd.output);
+    try expect(bad_cmd.code == 1, "failed exec is reported");
+    const mismatch = try ctx.exec(&.{ ctx.skewed, "kill-pane", id, null }, .both);
+    defer ctx.gpa.free(mismatch.output);
+    try expect(mismatch.code == 1 and std.mem.indexOf(u8, mismatch.output, "version mismatch") != null, "a skewed control request cannot change the session");
+    const rows = try paneList(ctx, a);
+    try expect(rows.len == 1 and rows[0].pane_id == initial.pane_id and rows[0].focused, "failed creates rolled back");
+    const final = try ctx.exec(&.{ ctx.kiwa, "kill-pane", id, null }, .both);
+    defer ctx.gpa.free(final.output);
+    try expect(final.code == 0 and final.output.len == 0, "final kill succeeds before server shutdown");
+    try expect(try o.waitExit() == 0, "the attached client detaches");
+    try ctx.waitServerGone(server_pid);
+}
+
 fn paneStartsWithClientDirAndEnv(ctx: *Ctx) !void {
+    const mask = sys.umask(0o027);
+    defer _ = sys.umask(mask);
     const o = try attachedWithPrompt(ctx);
     try o.send("pwd\r");
     try o.waitLine(ctx.dir);
     try o.send("clear; echo \"$TERM $COLORTERM ${TMUX-no-tmux} ${TMUX_PANE-no-pane}\"; echo \"$KIWA\"\r");
     try o.waitLine("xterm-256color truecolor no-tmux no-pane");
     try o.waitLine(ctx.socket);
+    try o.send("umask\r");
+    try o.waitLine("0027");
 }
 
 // The geometry model: where Kiwa puts the chrome and the panes, restated as
@@ -1785,6 +1915,20 @@ fn createWorkspace(o: *Outer) !void {
     try o.waitText(" new workspace ");
     try o.press(named(.enter, .{}));
     try o.waitGone(" new workspace ");
+}
+
+fn interactiveShellFallbacks(ctx: *Ctx) !void {
+    const o = try Outer.spawn(ctx, &.{ "/usr/bin/env", "SHELL=/no-such-kiwa-shell", ctx.kiwa.ptr, null }, .{ .cols = 120 });
+    defer o.destroy();
+    try o.waitLine("$");
+    try o.send("mkdir gone && cd gone && echo in-$(basename $PWD)\r");
+    try o.waitLine("in-gone");
+    ctx.gpa.free(try ctx.sh("rmdir gone"));
+    try prefixed(o, "v");
+    const left, const right = tabArea(120, 24).splitRight();
+    try waitBoxes(o, &.{ left, right });
+    try o.send("pwd\r");
+    try waitTextIn(o, ctx.dir, right);
 }
 
 fn newPanesStartInTheFocusedDirectory(ctx: *Ctx) !void {
@@ -3388,6 +3532,10 @@ fn paneClipboardWritesReachTheOuterTerminal(ctx: *Ctx) !void {
     try o.waitLine("asked");
     _ = try o.pump(200);
     try expect(std.mem.indexOf(u8, seen.items, "\x1b]52;") == null, "a clipboard read is not forwarded");
+    o.capture = null;
+    try o.send("printf '\\033]52;c;Ynll\\a'; exit\r");
+    _ = try o.waitExit();
+    try expect(std.mem.eql(u8, o.clipboard.items, "bye"), "the last clipboard write survives immediate exit");
 }
 
 const SidebarRow = struct { y: usize, text: []const u8 };
@@ -3736,6 +3884,29 @@ fn closingTheLastWorkspaceRemovesTheSave(ctx: *Ctx) !void {
     try b.waitLine(ctx.dir);
 }
 
+fn failedRestoreKeepsSnapshot(ctx: *Ctx) !void {
+    ctx.gpa.free(try ctx.sh(
+        \\mkdir state
+        \\{
+        \\  printf '{"version":1,"active_workspace":0,"workspaces":[{"root":"/","active_tab":0,"tabs":['
+        \\  tab='{"focused":0,"layout":{"pane":{}}}'
+        \\  printf '%s' "$tab"
+        \\  for i in $(seq 1 24); do printf ',%s' "$tab"; done
+        \\  printf ']}]}'
+        \\} >state/session.json
+    ));
+    const before = (try Saved.read(ctx)).?;
+    defer ctx.gpa.free(before.text);
+    // Enough descriptors to attach, but not to open every PTY.
+    const o = try Outer.spawn(ctx, &.{ "/bin/sh", "-c", "ulimit -n 24; exec \"$1\"", "sh", ctx.kiwa.ptr, null }, .{});
+    try ctx.outers.append(ctx.gpa, o);
+    try expect(try o.waitExit() == 1, "a failed restore fails the attach");
+    try expect(try o.hasLine("restore failed; saved session kept"), "restore failed during startup");
+    const after = try Saved.read(ctx) orelse return error.SnapshotDeleted;
+    defer ctx.gpa.free(after.text);
+    try expect(before.same(after), "a failed restore left the original snapshot in place");
+}
+
 fn corruptSaveIsMovedAside(ctx: *Ctx) !void {
     const state = try statePath(ctx, "");
     defer ctx.gpa.free(state);
@@ -3808,6 +3979,9 @@ fn remoteExecsSsh(ctx: *Ctx) !void {
 pub const Kind = enum { functional, perf };
 
 const cases = [_]struct { name: []const u8, run: *const fn (*Ctx) anyerror!void, kind: Kind = .functional }{
+    .{ .name = "CLI control: discover, send and capture", .run = cliInput },
+    .{ .name = "CLI control: detached creation, focus and kill", .run = cliDetached },
+    .{ .name = "CLI control: rollback, version skew and final kill", .run = cliFailures },
     .{ .name = "ctrl+b q restores the outer terminal and pops the kitty flags", .run = detachRestoresTerminal },
     .{ .name = "detach leaves the outer terminal's file status flags as they were", .run = detachKeepsFileStatusFlags },
     .{ .name = "a hangup on the server's terminal handle detaches the client", .run = terminalHangupDetaches },
@@ -3822,6 +3996,7 @@ const cases = [_]struct { name: []const u8, run: *const fn (*Ctx) anyerror!void,
     .{ .name = "second client takes over", .run = takeover },
     .{ .name = "kill-server stops the server", .run = killServer },
     .{ .name = "kill-server gives up on a server that survives SIGTERM after 5 s", .run = killServerGivesUpOnAServerThatStays },
+    .{ .name = "interactive shells recover from an invalid SHELL and a deleted split directory", .run = interactiveShellFallbacks },
     .{ .name = "the pane starts in the client's directory with Kiwa's environment", .run = paneStartsWithClientDirAndEnv },
     .{ .name = "colors and wide characters reach the outer terminal", .run = colorsAndWideChars },
     .{ .name = "hyperlinks reach the outer terminal", .run = hyperlinksReachTheOuterTerminal },
@@ -3903,6 +4078,7 @@ const cases = [_]struct { name: []const u8, run: *const fn (*Ctx) anyerror!void,
     .{ .name = "a restored workspace in a repository shows its branch and follows switches", .run = restoredWorkspaceShowsItsBranch },
     .{ .name = "typing and output do not rewrite session.json; a new OSC 7 directory does", .run = typingDoesNotSave },
     .{ .name = "closing the last workspace removes session.json and the next kiwa starts fresh", .run = closingTheLastWorkspaceRemovesTheSave },
+    .{ .name = "a failed restore keeps the original session.json", .run = failedRestoreKeepsSnapshot },
     .{ .name = "a corrupt session.json is moved aside and the server starts fresh", .run = corruptSaveIsMovedAside },
 };
 

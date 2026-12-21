@@ -73,6 +73,8 @@ const probe_seq = "\x1b[?u\x1b[?69$p\x1b[c";
 /// Pushes the kitty "disambiguate escape codes" flag.
 const kitty_push_seq = "\x1b[>1u";
 
+pub const restore_failed = "restore failed; saved session kept";
+
 const msg = struct {
     const detached = "detached";
     const elsewhere = "detached: attached elsewhere";
@@ -99,6 +101,7 @@ const Conn = struct {
     passed: ?sys.fd_t = null,
     /// Decodes the outer terminal's input.
     input: input.Decoder = .{},
+    paste_target: ?PaneId = null,
     prefix: prefix.Prefix = .{},
     /// Whether the replies to the attach probes may still come; the DA1
     /// reply ends them.
@@ -112,7 +115,7 @@ const Conn = struct {
     out: OutBuffer = .{},
     /// Encoded messages for the socket: an answer or a detach, after which
     /// the connection closes.
-    replies: std.ArrayList(u8) = .empty,
+    replies: @import("write_queue.zig") = .{},
     state: union(enum) {
         open,
         /// The server reads and writes the client's outer terminal through
@@ -148,7 +151,7 @@ const Conn = struct {
     drawn_chrome: ?u64 = null,
     /// Whether `frame` holds the key help box over the panes.
     drawn_help: bool = false,
-    notice: bool = false,
+    notice: ?[]const u8 = null,
     nav: chrome.Nav = .{ .workspace = 0 },
     mouse: mouse.State = .idle,
     /// The menu `frame` holds over the panes and chrome.
@@ -161,11 +164,6 @@ const Conn = struct {
     drawn_bar: bool = false,
     /// The outer window title last sent.
     title: std.ArrayList(u8) = .empty,
-
-    fn drewAt(c: *const Conn, p: Placement) bool {
-        for (c.drawn.items) |d| if (std.meta.eql(d, p)) return true;
-        return false;
-    }
 
     fn tty(c: *Conn) ?*Tty {
         return switch (c.state) {
@@ -213,6 +211,7 @@ const Server = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *std.process.Environ.Map,
+    child_umask: libc.mode_t,
     paths: paths_mod.Paths,
     poller: sys.Poller,
     listener: sys.fd_t,
@@ -223,7 +222,7 @@ const Server = struct {
     panes: std.AutoHashMapUnmanaged(PaneId, *Pane) = .empty,
     pane_fds: std.AutoHashMapUnmanaged(sys.fd_t, *Pane) = .empty,
     /// The last client's size; panes are laid out for it, attached or not.
-    size: ?protocol.Size = null,
+    size: protocol.Size = .{ .cols = 80, .rows = 24 },
     /// The visible panes and their rects, as `relayout` last computed them.
     geometry: layout.Geometry = .{},
     pane_style: layout.PaneStyle = .compact,
@@ -257,8 +256,7 @@ const Server = struct {
     /// The state directory, which holds `session.json`. Null when it could
     /// not be opened; the session is then not saved.
     state: ?std.Io.Dir,
-    /// The saved session, until the first client's size is known and it
-    /// is rebuilt.
+    /// Rebuilt on the first attach or control request.
     restore: ?Restore = null,
     /// The client's frame no longer matches the session.
     stale: bool = false,
@@ -356,7 +354,7 @@ const Server = struct {
             const p = while (it.next()) |p| {
                 if (p.*.pid == pid) break p.*;
             } else continue;
-            _ = p.drain();
+            _ = try s.drainPane(p);
             const id = p.id;
             s.destroyPane(p);
             try s.closePaneById(id);
@@ -364,22 +362,26 @@ const Server = struct {
         }
     }
 
+    fn drainPane(s: *Server, p: *Pane) !Pane.Drain {
+        const result = p.drain();
+        if (p.clipboard.items.len > 0) try s.forwardClipboard(p);
+        return result;
+    }
+
     fn onPane(s: *Server, p: *Pane, ready: sys.Ready) !void {
         if (ready.writable) p.flushPending() catch |e| std.log.err("pane write: {t}", .{e});
         if (ready.readable or ready.hangup) {
-            const d = p.drain();
+            const d = try s.drainPane(p);
             if (p.copy) |*copy| if (!copy.sync(&p.terminal)) {
                 p.endCopy();
                 if (s.client) |c| {
                     if (c.prefix.mode == .copy) c.prefix.mode = .normal;
                 }
             };
-            if (p.clipboard.items.len > 0) try s.forwardClipboard(p);
             if (d.bytes > 0) {
-                // Output in a hidden pane changes nothing on screen, except
-                // the first time it marks its tab or workspace.
-                if (s.isVisible(p.id) or (p.shown and s.session.noteOutput(p.id, d.bell))) try s.markStale();
-                if (s.session.tabOf(p.id)) |t| if (t.focused == p.id) try s.markName(t);
+                const owners = s.session.ownersOf(p.id).?;
+                if (s.isVisible(p.id) or (p.shown and s.session.noteOutput(owners, d.bell))) try s.markStale();
+                if (owners.tab.focused == p.id) try s.markName(owners.tab);
             }
             if (d.moved) try s.markSave();
             if (d.agent_changed) try s.markStale();
@@ -396,7 +398,7 @@ const Server = struct {
 
     fn syncPaneEvents(s: *Server, p: *Pane) !void {
         const current = p.events orelse return;
-        const want: sys.Interest = if (p.pending.items.len > 0) .read_write else .read;
+        const want: sys.Interest = if (p.pending.unsent().len > 0) .read_write else .read;
         try s.poller.modify(p.fd, current, want);
         p.events = want;
     }
@@ -471,15 +473,152 @@ const Server = struct {
             .stats => try s.printStats(c),
             .reload_config => try s.reloadConfig(c),
             .detach => |reason| if (s.client == c) try s.detach(c, reason) else s.dropConn(c),
-            .text => s.dropConn(c),
+            .control => |ctrl| {
+                if (c.state != .open) return s.dropConn(c);
+                if (ctrl.version != protocol.version) return s.reply(c, .{ .failure = .{
+                    .code = .operational,
+                    .message = "version mismatch; kiwa kill-server stops all panes, then kiwa restores the layout",
+                } });
+                var out: std.Io.Writer.Allocating = .init(s.gpa);
+                defer out.deinit();
+                s.control(ctrl.request, &out.writer) catch |e| return s.reply(c, .{ .failure = .{
+                    .code = switch (e) {
+                        error.InvalidKey, error.UnencodableKey, error.PasteTooLarge => .invalid,
+                        else => .operational,
+                    },
+                    .message = switch (e) {
+                        error.PaneNotFound => "pane not found; check kiwa panes",
+                        error.WorkspaceNotFound => "workspace not found; check kiwa panes",
+                        error.ChangeDirectoryFailed => "cannot enter the requested directory",
+                        error.ExecFailed => "cannot execute the requested program",
+                        error.FrameTooLarge => "output exceeds the protocol frame limit",
+                        error.QueueFull => "pane input queue full",
+                        error.UnencodableKey => "key cannot be encoded in this pane's keyboard mode",
+                        else => @errorName(e),
+                    },
+                } });
+                try s.reply(c, .{ .ok = out.written() });
+            },
+            .text, .ok, .failure => s.dropConn(c),
         }
+    }
+
+    fn control(s: *Server, request: protocol.Request, w: *std.Io.Writer) !void {
+        if (s.restore) |*r| s.restoreSession(r) catch |e| {
+            s.exit = .{ .reason = restore_failed, .hangup_child = true };
+            return e;
+        };
+        switch (request) {
+            .panes => {
+                for (s.session.workspaces.items) |ws| for (ws.tabs.items) |t| {
+                    s.tab_panes.clearRetainingCapacity();
+                    try t.layout.panes(s.gpa, &s.tab_panes);
+                    const active = ws.id == s.session.active and t.id == ws.active;
+                    for (s.tab_panes.items) |id| {
+                        const p = s.panes.get(id) orelse return error.PaneNotFound;
+                        var cwd: [sys.PATH_MAX]u8 = undefined;
+                        var comm: pane_mod.Comm = undefined;
+                        try paneLine(w, ws, t, id, active, p.cwd(&cwd), p.foreground(&comm), if (p.agent) |*a| a else null);
+                        if (w.end >= protocol.max_frame_len) return error.FrameTooLarge;
+                    }
+                };
+            },
+            .send_text, .send_key => |v| {
+                const p = s.panes.get(@fromBackingInt(v.pane)) orelse return error.PaneNotFound;
+                if (request == .send_text and v.data.len == 0) return;
+                if (s.client) |c| if (c.paste_target == p.id) return error.PasteInProgress;
+                if (request == .send_text) {
+                    if (v.data.len > input.default_paste_limit) return error.PasteTooLarge;
+                    const data = try s.gpa.dupe(u8, v.data);
+                    defer s.gpa.free(data);
+                    try p.send(.{ .paste = .{ .data = data } });
+                } else {
+                    const key = try prefix.parseTrigger(v.data);
+                    try p.send(.{ .key = .{ .code = key.code, .mods = key.mods } });
+                }
+                try s.syncPaneEvents(p);
+            },
+            .capture => |v| {
+                const p = s.panes.get(@fromBackingInt(v.pane)) orelse return error.PaneNotFound;
+                try p.capture(w, v.lines);
+            },
+            .new_workspace, .new_tab, .split => |v| {
+                const id = try s.createPane(std.meta.activeTag(request), v);
+                try w.print("{d}\n", .{@backingInt(id)});
+            },
+            .kill_pane => |raw| {
+                const id: PaneId = @fromBackingInt(raw);
+                if (!s.panes.contains(id)) return error.PaneNotFound;
+                try s.closePaneById(id);
+            },
+        }
+    }
+
+    fn createPane(s: *Server, kind: std.meta.Tag(protocol.Request), opts: protocol.Create) !PaneId {
+        const ss = &s.session;
+        const area = s.tabArea(s.size);
+        var buf: [sys.PATH_MAX]u8 = undefined;
+        var cwd = opts.cwd;
+        const id = switch (kind) {
+            .new_workspace => blk: {
+                if (cwd.len == 0) return error.MissingDirectory;
+                const ws = try ss.addWorkspace(cwd);
+                break :blk ws.activeTab().focused;
+            },
+            .new_tab => blk: {
+                const ws = ss.findWorkspace(@fromBackingInt(opts.target)) orelse return error.WorkspaceNotFound;
+                if (cwd.len == 0) cwd = ws.root_dir;
+                break :blk (try ss.addTab(ws)).focused;
+            },
+            .split => blk: {
+                const p = s.panes.get(@fromBackingInt(opts.target)) orelse return error.PaneNotFound;
+                if (cwd.len == 0) cwd = p.cwd(&buf) orelse return error.UnknownDirectory;
+                break :blk try ss.splitPane(p.id, area, if (opts.down) .down else .right);
+            },
+            else => unreachable,
+        };
+        const owners = ss.ownersOf(id).?;
+        const t = owners.tab;
+        {
+            // Commit focus and resize existing PTYs only after exec succeeds.
+            errdefer {
+                _ = ss.closePane(id);
+                if (kind == .new_workspace) s.git.prune(s.gpa, ss.workspaces.items);
+            }
+            if (kind == .new_workspace) {
+                if (opts.name.len > 0) try ss.renameWorkspace(owners.workspace, opts.name);
+                owners.workspace.git = try s.git.watch(s.gpa, cwd);
+            } else if (kind == .new_tab and opts.name.len > 0) try ss.renameTab(t, opts.name);
+            var geometry: layout.Geometry = .{};
+            defer geometry.deinit(s.gpa);
+            try t.layout.resolve(s.gpa, area, s.pane_style, null, &geometry);
+            const size = for (geometry.panes.items) |pl| {
+                if (pl.pane == id) break paneSize(pl.inner);
+            } else unreachable;
+            try s.spawnPane(id, size, cwd, opts.argv);
+        }
+        if (opts.focus) {
+            try s.clearSelection();
+            if (s.client) |c| {
+                if (c.prefix.mode == .copy) {
+                    if (s.focusedPane()) |p| p.endCopy();
+                    c.prefix.mode = .normal;
+                }
+                s.cancelPaste(c);
+                c.mouse = .idle;
+            }
+            _ = ss.revealPane(id);
+        }
+        try s.nameNewPane(t, id, cwd);
+        try s.showChanges();
+        return id;
     }
 
     fn reloadConfig(s: *Server, c: *Conn) !void {
         const attached = s.client == c;
         if (!attached and c.state != .open) return s.dropConn(c);
         if (attached) {
-            c.notice = false;
+            c.notice = null;
             try s.setDeadline(.notice, null);
         }
         var line: usize = 0;
@@ -504,11 +643,7 @@ const Server = struct {
         }
         try s.relayout(false);
         try s.markStale();
-        if (attached) {
-            c.notice = true;
-            try s.setDeadline(.notice, monotonicNs() + delay_ns.get(.notice));
-            return s.markStale();
-        }
+        if (attached) return s.showNotice(c, "Configuration reloaded");
         try s.scratch.print(s.gpa, "Reloaded {s}. Scrollback limits apply to new panes.\n", .{s.config_path});
         try s.answer(c);
     }
@@ -535,9 +670,17 @@ const Server = struct {
 
     /// Sends `scratch` as a request's answer and closes the connection.
     fn answer(s: *Server, c: *Conn) !void {
+        try s.reply(c, .{ .text = s.scratch.items });
+    }
+
+    fn reply(s: *Server, c: *Conn, message: protocol.Message) !void {
         if (c.state != .open) return s.dropConn(c);
         c.state = .closing;
-        try protocol.append(s.gpa, &c.replies, .{ .text = s.scratch.items });
+        try protocol.append(s.gpa, &c.replies.bytes, message);
+        if (s.exit != null) {
+            finishReply(c);
+            return s.dropConn(c);
+        }
         try s.flushReplies(c);
     }
 
@@ -572,9 +715,14 @@ const Server = struct {
         s.size = c.size;
         if (s.session.isEmpty()) {
             if (s.restore) |*r| {
-                try s.restoreSession(r);
+                s.restoreSession(r) catch |e| {
+                    std.log.err("restoring session: {t}", .{e});
+                    s.exit = .{ .reason = restore_failed, .hangup_child = true };
+                    return;
+                };
             } else {
-                try s.openPane(try s.newWorkspace(h.cwd), h.cwd);
+                const cwd = startDir(s.env, h.cwd, null);
+                try s.openPane(try s.newWorkspace(cwd), cwd);
             }
             if (s.exit != null) return;
         } else {
@@ -602,9 +750,8 @@ const Server = struct {
         if (!preserve_drag) for (s.conns.items) |c| {
             if (c.mouse == .dragging_border) c.mouse = .idle;
         };
-        const size = s.size orelse return;
         if (s.session.isEmpty()) return;
-        try s.session.view(s.tabArea(size), s.pane_style, &s.geometry);
+        try s.session.view(s.tabArea(s.size), s.pane_style, &s.geometry);
         for (s.geometry.panes.items) |pl| {
             const p = s.panes.get(pl.pane) orelse continue;
             p.shown = true;
@@ -623,19 +770,21 @@ const Server = struct {
         try s.relayout(false);
         const size = for (s.geometry.panes.items) |pl| {
             if (pl.pane == id) break paneSize(pl.inner);
-        } else s.size orelse protocol.Size{ .cols = 80, .rows = 24 };
-        s.spawnPane(id, size, cwd) catch |e| {
+        } else s.size;
+        s.spawnPane(id, size, cwd, "") catch |e| {
             std.log.err("pane start: {t}", .{e});
             return s.closePanes(&.{}, s.session.closePane(id));
         };
-        // A new pane always goes on the visible tab.
-        s.panes.get(id).?.shown = true;
-        if (s.session.tabOf(id)) |t| {
-            _ = try s.session.setDynamicName(t, names.directory(cwd, s.env.get("HOME")));
-            try s.markName(t);
-        }
+        s.panes.get(id).?.shown = s.isVisible(id);
+        try s.nameNewPane(s.session.tabOf(id).?, id, cwd);
         try s.markStale();
         try s.markSave();
+    }
+
+    fn nameNewPane(s: *Server, t: *session_mod.Tab, id: PaneId, cwd: []const u8) !void {
+        if (t.focused != id) return;
+        _ = try s.session.setDynamicName(t, names.directory(cwd, s.env.get("HOME")));
+        try s.markName(t);
     }
 
     /// Rebuilds the saved session for the first client: a new shell in
@@ -651,35 +800,27 @@ const Server = struct {
         s.sidebar_width = s.configuration.sidebar_width orelse r.doc.sidebar_width;
         for (s.session.workspaces.items) |ws| ws.git = try s.git.watch(s.gpa, ws.root_dir);
 
-        const area = s.tabArea(s.size.?);
+        const area = s.tabArea(s.size);
         var placed: std.ArrayList(Placement) = .empty;
         defer placed.deinit(s.gpa);
-        var failed: std.ArrayList(PaneId) = .empty;
-        defer failed.deinit(s.gpa);
+        var next: usize = 0;
         for (s.session.workspaces.items) |ws| for (ws.tabs.items) |t| {
             placed.clearRetainingCapacity();
             try t.layout.place(s.gpa, area, &placed);
             for (placed.items) |pl| {
-                const saved = for (restored.items) |x| {
-                    if (x.pane == pl.pane) break x;
-                } else unreachable;
+                const saved = restored.items[next];
+                std.debug.assert(saved.pane == pl.pane);
+                next += 1;
                 const inner = if (t.zoomed and pl.pane == t.focused) area else pl.inner;
-                s.spawnPane(pl.pane, paneSize(inner), startDir(s.env, saved)) catch |e| {
-                    std.log.err("pane start: {t}", .{e});
-                    try failed.append(s.gpa, pl.pane);
-                };
+                try s.spawnPane(pl.pane, paneSize(inner), startDir(s.env, saved.cwd, saved.root), "");
             }
             if (s.panes.get(t.focused)) |pane| _ = try s.session.setDynamicName(t, names.directory(pane.start_dir, s.env.get("HOME")));
             try s.markName(t);
         };
-        r.arena.deinit();
-        s.restore = null;
-        for (failed.items) |id| {
-            try s.closePanes(&.{}, s.session.closePane(id));
-            if (s.exit != null) return;
-        }
         try s.relayout(false);
         try s.markStale();
+        r.arena.deinit();
+        s.restore = null;
     }
 
     /// Arms the save deadline unless it is armed already.
@@ -812,12 +953,18 @@ const Server = struct {
         p.destroy();
     }
 
-    fn spawnPane(s: *Server, id: PaneId, size: protocol.Size, cwd: []const u8) !void {
+    fn spawnPane(s: *Server, id: PaneId, size: protocol.Size, cwd: []const u8, args: []const u8) !void {
         var env = try s.env.clone(s.gpa);
         defer env.deinit();
         try env.put("TERM", "xterm-256color");
         try env.put("COLORTERM", "truecolor");
         try env.put("KIWA", s.paths.socket);
+        try env.put("KIWA_SOCKET", s.paths.socket);
+        const owners = s.session.ownersOf(id).?;
+        var number: [10]u8 = undefined;
+        try env.put("KIWA_PANE", try std.mem.print(&number, "{d}", .{@backingInt(id)}));
+        try env.put("KIWA_TAB", try std.mem.print(&number, "{d}", .{@backingInt(owners.tab.id)}));
+        try env.put("KIWA_WORKSPACE", try std.mem.print(&number, "{d}", .{@backingInt(owners.workspace.id)}));
         _ = env.swapRemove("TMUX");
         _ = env.swapRemove("TMUX_PANE");
         const block = try env.createPosixBlock(s.gpa, .{});
@@ -830,7 +977,24 @@ const Server = struct {
 
         try s.panes.ensureUnusedCapacity(s.gpa, 1);
         try s.pane_fds.ensureUnusedCapacity(s.gpa, 1);
-        const p = try Pane.spawn(s.gpa, s.io, .{ .id = id, .size = size, .shell = shell, .cwd = cwd_z, .env = block.slice, .scrollback = s.configuration.scrollback_lines });
+        const argv = try s.gpa.allocSentinel(?[*:0]const u8, std.mem.countScalar(u8, args, 0), null);
+        defer s.gpa.free(argv);
+        var tail = args;
+        for (argv) |*arg| {
+            const len = std.mem.indexOfScalar(u8, tail, 0).?;
+            arg.* = tail[0..len :0].ptr;
+            tail = tail[len + 1 ..];
+        }
+        const p = try Pane.spawn(s.gpa, s.io, .{
+            .id = id,
+            .size = size,
+            .program = if (argv.len == 0) .{ .shell = shell } else .{ .argv = argv },
+            .path = s.env.get("PATH") orelse "/bin:/usr/bin",
+            .child_umask = s.child_umask,
+            .cwd = cwd_z,
+            .env = block.slice,
+            .scrollback = s.configuration.scrollback_lines,
+        });
         errdefer {
             p.hangup();
             p.destroy();
@@ -839,6 +1003,26 @@ const Server = struct {
         p.events = .read;
         s.panes.putAssumeCapacity(id, p);
         s.pane_fds.putAssumeCapacity(p.fd, p);
+    }
+
+    fn showNotice(s: *Server, c: *Conn, message: []const u8) !void {
+        c.notice = message;
+        try s.setDeadline(.notice, monotonicNs() + delay_ns.get(.notice));
+        try s.markStale();
+    }
+
+    fn inputError(s: *Server, e: anyerror) !void {
+        if (e == error.UnencodableKey) return;
+        if (e == error.QueueFull) return s.showNotice(s.client.?, "Pane input queue full; input rejected");
+        std.log.err("pane write: {t}", .{e});
+    }
+
+    fn cancelPaste(s: *Server, c: *Conn) void {
+        const id = c.paste_target orelse return;
+        c.paste_target = null;
+        const p = s.panes.get(id) orelse return;
+        p.cancelPaste() catch |e| std.log.err("ending paste: {t}", .{e});
+        s.syncPaneEvents(p) catch |e| std.log.err("pane events: {t}", .{e});
     }
 
     fn drainInput(s: *Server, c: *Conn) !void {
@@ -872,9 +1056,20 @@ const Server = struct {
             }
             switch (outcome) {
                 .pane => |pane_ev| if (s.focusedPane()) |p| {
-                    // Typing returns a scrolled-back pane to the live screen.
+                    if (pane_ev == .paste) {
+                        if (!pane_ev.paste.first and c.paste_target != p.id) continue;
+                        c.paste_target = if (pane_ev.paste.last) null else p.id;
+                    }
+                    p.send(pane_ev) catch |e| {
+                        if (pane_ev == .paste) {
+                            c.paste_target = null;
+                            p.cancelPaste() catch |err| try s.inputError(err);
+                        }
+                        try s.inputError(e);
+                        try s.syncPaneEvents(p);
+                        continue;
+                    };
                     if (pane_ev == .key or pane_ev == .paste) if (p.followLive()) try s.markStale();
-                    p.send(pane_ev) catch |e| std.log.err("pane write: {t}", .{e});
                     try s.syncPaneEvents(p);
                 },
                 .action => |a| {
@@ -923,7 +1118,11 @@ const Server = struct {
                     directory.message = "Workspace directory is missing; choose another";
                     return s.openDialog(c, .{ .directory = directory });
                 }
-                return s.openPane(try ss.newTab(), cwd);
+                const id = ss.newTab() catch |e| switch (e) {
+                    error.IdExhausted => return s.showNotice(c, "Session ID limit reached"),
+                    else => return e,
+                };
+                return s.openPane(id, cwd);
             },
             .new_workspace => {
                 const cwd = s.focusedCwd(&cwd_buf);
@@ -937,7 +1136,8 @@ const Server = struct {
                 const cwd = s.focusedCwd(&cwd_buf);
                 const id = ss.split(area, axis) catch |e| switch (e) {
                     error.TooSmall => return,
-                    error.OutOfMemory => return error.OutOfMemory,
+                    error.IdExhausted => return s.showNotice(c, "Session ID limit reached"),
+                    else => return e,
                 };
                 return s.openPane(id, cwd);
             },
@@ -1130,7 +1330,14 @@ const Server = struct {
             try s.markSave();
         } else {
             c.prefix.mode = .normal;
-            try s.openPane(try s.newWorkspace(resolved), resolved);
+            const pane = s.newWorkspace(resolved) catch |e| switch (e) {
+                error.IdExhausted => {
+                    try s.showNotice(c, "Session ID limit reached");
+                    return true;
+                },
+                else => return e,
+            };
+            try s.openPane(pane, resolved);
         }
         return true;
     }
@@ -1346,7 +1553,7 @@ const Server = struct {
     fn deliverMouse(s: *Server, pane: PaneId, ev: input.Mouse) !void {
         const p = s.panes.get(pane) orelse return;
         const r = (s.placementOf(pane) orelse return).inner;
-        p.sendMouse(ev, @as(i32, ev.x) - r.x, @as(i32, ev.y) - r.y) catch |e| std.log.err("pane write: {t}", .{e});
+        p.sendMouse(ev, @as(i32, ev.x) - r.x, @as(i32, ev.y) - r.y) catch |e| try s.inputError(e);
         try s.syncPaneEvents(p);
     }
 
@@ -1357,7 +1564,10 @@ const Server = struct {
         const p = s.panes.get(pane) orelse return;
         if (p.terminal.screens.active_key == .alternate) {
             const arrow: input.Event = .{ .key = .named(if (up) .arrow_up else .arrow_down, .{}) };
-            for (0..lines) |_| p.send(arrow) catch |e| std.log.err("pane write: {t}", .{e});
+            for (0..lines) |_| p.send(arrow) catch |e| {
+                try s.inputError(e);
+                break;
+            };
             return s.syncPaneEvents(p);
         }
         p.scrollBack(if (up) lines else -lines);
@@ -1438,8 +1648,8 @@ const Server = struct {
 
     /// Where a new pane starts: the focused pane's directory.
     fn focusedCwd(s: *const Server, buf: *[sys.PATH_MAX]u8) []const u8 {
-        const p = s.focusedPane() orelse return "/";
-        return p.cwd(buf) orelse "/";
+        const cwd = if (s.focusedPane()) |p| p.cwd(buf) else null;
+        return startDir(s.env, cwd, s.session.activeWorkspace().root_dir);
     }
 
     fn onReply(s: *Server, c: *Conn, r: input.Reply) !void {
@@ -1530,7 +1740,7 @@ const Server = struct {
                 .names => try s.checkDueNames(),
                 .agents => try s.checkDueAgents(),
                 .notice => if (s.client) |c| {
-                    c.notice = false;
+                    c.notice = null;
                     try s.markStale();
                 },
                 .save => s.save(),
@@ -1629,10 +1839,10 @@ const Server = struct {
     fn compose(s: *Server, c: *Conn, all: bool) !void {
         const focus = s.session.focused();
         const st: chrome.Styles = .of(s.theme(c));
-        var moved = all or c.drawn.items.len != s.geometry.panes.items.len;
-        for (s.geometry.panes.items) |pl| {
-            if (!c.drewAt(pl)) moved = true;
-        }
+        const moved = all or c.drawn.items.len != s.geometry.panes.items.len or
+            for (c.drawn.items, s.geometry.panes.items) |prev, current| {
+                if (!std.meta.eql(prev, current)) break true;
+            } else false;
         if (moved) {
             const area = s.geometry.area;
             for (area.y..@as(usize, area.y) + area.rows) |y| {
@@ -1753,10 +1963,10 @@ const Server = struct {
     /// then layout order.
     fn collectAgents(s: *Server) !void {
         s.chrome_agents.clearRetainingCapacity();
-        var any = false;
         var it = s.panes.valueIterator();
-        while (it.next()) |p| any = any or p.*.agent != null;
-        if (!any) return;
+        while (it.next()) |p| {
+            if (p.*.agent != null) break;
+        } else return;
         const focused = s.session.focused();
         s.agent_ends.clearRetainingCapacity();
         for (s.session.workspaces.items) |ws| {
@@ -1825,15 +2035,16 @@ const Server = struct {
     /// Writes what the socket accepts and closes the connection once its
     /// replies are out.
     fn flushReplies(s: *Server, c: *Conn) Error!void {
-        while (c.replies.items.len > 0) {
-            const n = sys.write(c.fd, c.replies.items) catch |e| switch (e) {
+        while (c.replies.unsent().len > 0) {
+            const n = sys.write(c.fd, c.replies.unsent()) catch |e| switch (e) {
                 error.WouldBlock => break,
                 else => return s.dropConn(c),
             };
-            c.replies.replaceRangeAssumeCapacity(0, n, &.{});
+            c.replies.consume(n);
         }
-        if (c.replies.items.len == 0 and c.state == .closing) return s.dropConn(c);
-        const want: sys.Interest = if (c.replies.items.len == 0) .read else .read_write;
+        const empty = c.replies.unsent().len == 0;
+        if (empty and c.state == .closing) return s.dropConn(c);
+        const want: sys.Interest = if (empty) .read else .read_write;
         try s.poller.modify(c.fd, c.events, want);
         c.events = want;
     }
@@ -1844,7 +2055,7 @@ const Server = struct {
         if (c.state == .closing or c.state == .closed) return;
         s.releaseTerminal(c);
         c.state = .closing;
-        try protocol.append(s.gpa, &c.replies, .{ .detach = reason });
+        try protocol.append(s.gpa, &c.replies.bytes, .{ .detach = reason });
         try s.flushReplies(c);
     }
 
@@ -1855,6 +2066,7 @@ const Server = struct {
         const t = c.tty() orelse return;
         if (s.client == c) {
             if (s.focusedPane()) |p| p.endCopy();
+            s.cancelPaste(c);
             s.client = null;
         }
         c.out.dropQueued();
@@ -1876,6 +2088,13 @@ const Server = struct {
         sys.close(c.fd);
     }
 
+    fn finishReply(c: *Conn) void {
+        const timeout: libc.timeval = .{ .sec = 1, .usec = 0 };
+        _ = libc.fcntl(c.fd, libc.F.SETFL, @as(c_int, 0));
+        _ = libc.setsockopt(c.fd, libc.SOL.SOCKET, libc.SO.SNDTIMEO, &timeout, @sizeOf(libc.timeval));
+        sys.writeAll(c.fd, c.replies.unsent()) catch {};
+    }
+
     /// Tells the attached client why the server is going away, waiting at
     /// most a second for it to read the message.
     fn shutdown(s: *Server, e: Exit) void {
@@ -1890,12 +2109,8 @@ const Server = struct {
         while (it.next()) |p| if (e.hangup_child) p.*.hangup();
         if (s.client) |c| {
             s.releaseTerminal(c);
-            c.replies.clearRetainingCapacity();
-            if (protocol.append(s.gpa, &c.replies, .{ .detach = e.reason })) {
-                const timeout: libc.timeval = .{ .sec = 1, .usec = 0 };
-                _ = libc.fcntl(c.fd, libc.F.SETFL, @as(c_int, 0));
-                _ = libc.setsockopt(c.fd, libc.SOL.SOCKET, libc.SO.SNDTIMEO, &timeout, @sizeOf(libc.timeval));
-                sys.writeAll(c.fd, c.replies.items) catch {};
+            if (protocol.append(s.gpa, &c.replies.bytes, .{ .detach = e.reason })) {
+                finishReply(c);
             } else |_| {}
         }
         for (s.conns.items) |c| s.dropConn(c);
@@ -1920,6 +2135,44 @@ const Server = struct {
     }
 };
 
+fn utf8(text: ?[]const u8) ?[]const u8 {
+    const bytes = text orelse return null;
+    return if (std.unicode.utf8ValidateSlice(bytes)) bytes else null;
+}
+
+fn paneLine(w: *std.Io.Writer, ws: *const session_mod.Workspace, t: *const session_mod.Tab, id: PaneId, active: bool, cwd: ?[]const u8, program: ?[]const u8, agent: ?*const @import("agent.zig").Agent) !void {
+    try std.json.Stringify.value(.{
+        .workspace_id = @backingInt(ws.id),
+        .workspace = utf8(ws.name.text()) orelse "�",
+        .tab_id = @backingInt(t.id),
+        .tab = utf8(t.name.text()) orelse "�",
+        .pane_id = @backingInt(id),
+        .active = active,
+        .focused = active and t.focused == id,
+        .cwd = utf8(cwd),
+        .program = utf8(program),
+        .state = if (agent) |a| a.state else null,
+        .kind = if (agent) |a| a.kind else null,
+        .app = if (agent) |a| if (a.app_len > 0) utf8(a.app()) else null else null,
+    }, .{}, w);
+    try w.writeByte('\n');
+}
+
+test "pane metadata is a flat JSON line even with control bytes and invalid UTF-8" {
+    const testing = std.testing;
+    var ss: Session = .init(testing.allocator, "sh");
+    defer ss.deinit();
+    const id = try ss.newWorkspace("/bad\xff");
+    try ss.renameTab(ss.activeTab(), "a\n\"b");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try paneLine(&out.writer, ss.activeWorkspace(), ss.activeTab(), id, true, "/\xff", "sh", null);
+    try testing.expectEqualStrings(
+        \\{"workspace_id":1,"workspace":"�","tab_id":2,"tab":"a\n\"b","pane_id":3,"active":true,"focused":true,"cwd":null,"program":"sh","state":null,"kind":null,"app":null}
+        \\
+    , out.written());
+}
+
 const monotonicNs = sys.monotonicNs;
 
 fn sanitize(size: protocol.Size) protocol.Size {
@@ -1927,7 +2180,7 @@ fn sanitize(size: protocol.Size) protocol.Size {
 }
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, paths: paths_mod.Paths) !u8 {
-    _ = sys.umask(0o077);
+    const child_umask = sys.umask(0o077);
     const ready_fd: ?sys.fd_t = if (env.get(ready_fd_env)) |v| std.fmt.parseInt(sys.fd_t, v, 10) catch null else null;
     _ = env.swapRemove(ready_fd_env);
     defer if (ready_fd) |fd| sys.close(fd);
@@ -1966,6 +2219,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, pa
         .gpa = gpa,
         .io = io,
         .env = env,
+        .child_umask = child_umask,
         .paths = paths,
         .poller = poller,
         .listener = listener,
@@ -2016,10 +2270,8 @@ fn loadSaved(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?Server.Resto
     return null;
 }
 
-/// Where a restored pane's shell starts: its saved directory, else its
-/// workspace's root, else $HOME, else /, whichever is still a directory.
-fn startDir(env: *const std.process.Environ.Map, r: persist.Restored) []const u8 {
-    for ([_]?[]const u8{ r.cwd, r.root, env.get("HOME") }) |dir| {
+fn startDir(env: *const std.process.Environ.Map, cwd: ?[]const u8, root: ?[]const u8) []const u8 {
+    for ([_]?[]const u8{ cwd, root, env.get("HOME") }) |dir| {
         if (dir) |d| if (paths_mod.isDir(d)) return d;
     }
     return "/";

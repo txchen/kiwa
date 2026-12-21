@@ -76,7 +76,7 @@ pub const Session = struct {
     /// Meaningless while `workspaces` is empty.
     active: WorkspaceId = undefined,
     /// Every id comes from this one counter, so no id is ever reused.
-    next_id: u32 = 1,
+    next_id: u64 = 1,
     /// The dynamic name a new tab starts with.
     tab_name: []const u8,
     placed: std.ArrayList(Placement) = .empty,
@@ -112,13 +112,20 @@ pub const Session = struct {
         unreachable;
     }
 
-    pub fn nextId(s: *Session, comptime T: type) T {
+    pub fn nextId(s: *Session, comptime T: type) !T {
+        if (s.next_id > std.math.maxInt(u32)) return error.IdExhausted;
         defer s.next_id += 1;
         return @fromBackingInt(@intCast(s.next_id));
     }
 
     /// Adds a workspace rooted at `root_dir` with one tab and selects it.
     pub fn newWorkspace(s: *Session, root_dir: []const u8) !PaneId {
+        const ws = try s.addWorkspace(root_dir);
+        s.active = ws.id;
+        return ws.activeTab().focused;
+    }
+
+    pub fn addWorkspace(s: *Session, root_dir: []const u8) !*Workspace {
         const gpa = s.gpa;
         try s.workspaces.ensureUnusedCapacity(gpa, 1);
         const ws = try gpa.create(Workspace);
@@ -127,12 +134,12 @@ pub const Session = struct {
         errdefer gpa.free(root);
         const name = try gpa.dupe(u8, rootName(root_dir));
         errdefer gpa.free(name);
-        ws.* = .{ .id = s.nextId(WorkspaceId), .name = .{ .dynamic = name }, .root_dir = root, .active = undefined };
+        ws.* = .{ .id = try s.nextId(WorkspaceId), .name = .{ .dynamic = name }, .root_dir = root, .active = undefined };
         errdefer ws.tabs.deinit(gpa);
-        const pane = try s.addTab(ws);
+        _ = try s.addTab(ws);
+        if (s.isEmpty()) s.active = ws.id;
         s.workspaces.appendAssumeCapacity(ws);
-        s.active = ws.id;
-        return pane;
+        return ws;
     }
 
     pub fn findWorkspace(s: *const Session, id: WorkspaceId) ?*Workspace {
@@ -140,12 +147,17 @@ pub const Session = struct {
         return null;
     }
 
-    /// The tab whose layout holds `pane`.
-    pub fn tabOf(s: *const Session, pane: PaneId) ?*Tab {
+    pub const Owners = struct { workspace: *Workspace, tab: *Tab };
+
+    pub fn ownersOf(s: *const Session, pane: PaneId) ?Owners {
         for (s.workspaces.items) |ws| for (ws.tabs.items) |t| {
-            if (t.layout.contains(pane)) return t;
+            if (t.layout.contains(pane)) return .{ .workspace = ws, .tab = t };
         };
         return null;
+    }
+
+    pub fn tabOf(s: *const Session, pane: PaneId) ?*Tab {
+        return (s.ownersOf(pane) orelse return null).tab;
     }
 
     /// Whether the tab row shows `t`: it belongs to the active workspace.
@@ -206,33 +218,41 @@ pub const Session = struct {
 
     /// Adds a tab at the end of the current workspace and selects it.
     pub fn newTab(s: *Session) !PaneId {
-        return s.addTab(s.activeWorkspace());
+        const ws = s.activeWorkspace();
+        const t = try s.addTab(ws);
+        ws.active = t.id;
+        return t.focused;
     }
 
-    fn addTab(s: *Session, ws: *Workspace) !PaneId {
+    pub fn addTab(s: *Session, ws: *Workspace) !*Tab {
         const gpa = s.gpa;
         try ws.tabs.ensureUnusedCapacity(gpa, 1);
         const t = try gpa.create(Tab);
         errdefer gpa.destroy(t);
         const name = try gpa.dupe(u8, s.tab_name);
         errdefer gpa.free(name);
-        const id = s.nextId(TabId);
-        const pane = s.nextId(PaneId);
+        const id = try s.nextId(TabId);
+        const pane = try s.nextId(PaneId);
         t.* = .{ .id = id, .name = .{ .dynamic = name }, .layout = try .init(gpa, pane), .focused = pane };
+        if (ws.tabs.items.len == 0) ws.active = id;
         ws.tabs.appendAssumeCapacity(t);
-        ws.active = id;
-        return pane;
+        return t;
     }
 
     /// Splits the focused pane inside `area`, the area the active tab owns.
     /// The new pane takes focus.
     pub fn split(s: *Session, area: Rect, axis: layout.Axis) !PaneId {
         const t = s.activeTab();
-        const pane: PaneId = @fromBackingInt(@intCast(s.next_id));
-        try t.layout.split(s.gpa, area, t.focused, axis, pane);
-        _ = s.nextId(PaneId);
+        const pane = try s.splitPane(t.focused, area, axis);
         t.focused = pane;
         t.zoomed = false;
+        return pane;
+    }
+
+    pub fn splitPane(s: *Session, target: PaneId, area: Rect, axis: layout.Axis) !PaneId {
+        const t = s.tabOf(target) orelse return error.PaneNotFound;
+        const pane = try s.nextId(PaneId);
+        try t.layout.split(s.gpa, area, target, axis, pane);
         return pane;
     }
 
@@ -405,9 +425,9 @@ pub const Session = struct {
 
     /// Records output in an unseen tab and, if hidden, its workspace.
     /// Returns whether either activity marker changed.
-    pub fn noteOutput(s: *Session, pane: PaneId, bell: bool) bool {
-        const ws = s.workspaceOf(pane) orelse return false;
-        const t = s.tabOf(pane) orelse return false;
+    pub fn noteOutput(s: *Session, owners: Owners, bell: bool) bool {
+        const ws = owners.workspace;
+        const t = owners.tab;
         if (ws.id == s.active and ws.active == t.id) return false;
         const next: Activity = if (bell or t.activity == .bell) .bell else .output;
         var changed = next != t.activity;
@@ -418,13 +438,6 @@ pub const Session = struct {
             ws.activity = ws_next;
         }
         return changed;
-    }
-
-    fn workspaceOf(s: *const Session, pane: PaneId) ?*Workspace {
-        for (s.workspaces.items) |ws| for (ws.tabs.items) |t| {
-            if (t.layout.contains(pane)) return ws;
-        };
-        return null;
     }
 
     /// The visible panes of the current tab inside `area`. A zoomed pane
@@ -527,6 +540,41 @@ test "a workspace is named after its directory and starts with one tab and pane"
         \\  1: sh, 1 pane (active)
         \\
     );
+}
+
+test "explicit creation preserves the active workspace, tab, focus, and zoom" {
+    var s: Session = .init(testing.allocator, "sh");
+    defer s.deinit();
+    const first = try s.newWorkspace("/one");
+    const focused = try s.split(screen, .right);
+    try testing.expect(s.toggleZoom());
+    const other = try s.addWorkspace("/two");
+    const original = other.active;
+    const added = try s.addTab(other);
+    try testing.expectEqual(original, other.active);
+    const hidden = try s.splitPane(added.focused, screen, .down);
+    try testing.expectEqual(added, s.tabOf(hidden).?);
+    const sibling = try s.splitPane(first, screen, .down);
+    try testing.expectEqual(focused, s.focused());
+    try testing.expect(s.activeTab().zoomed);
+    try testing.expect(s.revealPane(sibling));
+    try testing.expectEqual(sibling, s.focused());
+    try testing.expect(!s.activeTab().zoomed);
+    try testing.expect(s.revealPane(hidden));
+    try testing.expectEqual(other.id, s.active);
+    try testing.expectEqual(added.id, other.active);
+    try testing.expectEqual(hidden, s.focused());
+}
+
+test "id exhaustion never wraps or adds an incomplete tab" {
+    var s: Session = .init(testing.allocator, "sh");
+    defer s.deinit();
+    const first = try s.newWorkspace("/one");
+    s.next_id = std.math.maxInt(u32);
+    try testing.expectError(error.IdExhausted, s.newTab());
+    try testing.expectError(error.IdExhausted, s.split(screen, .right));
+    try testing.expectEqual(first, s.focused());
+    try testing.expectEqual(1, s.activeWorkspace().tabs.items.len);
 }
 
 test "ids are never reused after closes" {
@@ -724,9 +772,9 @@ test "only the visible tab is placed, and a zoomed pane fills the area" {
 test "output marks unseen tabs and workspaces, bells outrank output, and viewing clears each tab" {
     var s: Session = .init(testing.allocator, "sh");
     defer s.deinit();
-    const a = try s.newWorkspace("/one");
-    const hidden_tab = try s.newTab();
-    const b = try s.newWorkspace("/two");
+    const a = s.ownersOf(try s.newWorkspace("/one")).?;
+    const hidden_tab = s.ownersOf(try s.newTab()).?;
+    const b = s.ownersOf(try s.newWorkspace("/two")).?;
     try testing.expect(!s.noteOutput(b, false));
     try testing.expect(s.noteOutput(a, false));
     try testing.expect(s.noteOutput(hidden_tab, false));
@@ -743,9 +791,9 @@ test "output marks unseen tabs and workspaces, bells outrank output, and viewing
     try testing.expect(s.selectWorkspace(0));
     try testing.expectEqual(.none, s.activeWorkspace().activity);
     try testing.expectEqual(.none, s.activeTab().activity);
-    try testing.expectEqual(.output, s.tabOf(a).?.activity);
+    try testing.expectEqual(.output, a.tab.activity);
     try testing.expect(s.noteOutput(a, true));
-    try testing.expectEqual(.bell, s.tabOf(a).?.activity);
+    try testing.expectEqual(.bell, a.tab.activity);
     try testing.expectEqual(.none, s.activeWorkspace().activity);
     try testing.expect(s.selectTab(0));
     try testing.expectEqual(.none, s.activeTab().activity);

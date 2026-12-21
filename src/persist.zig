@@ -248,7 +248,8 @@ fn buildWorkspace(s: *Session, saved: Workspace) !*session.Workspace {
     const root = try gpa.dupe(u8, saved.root);
     errdefer gpa.free(root);
     const name = try ownName(gpa, saved.name, session.rootName(root));
-    ws.* = .{ .id = s.nextId(session.WorkspaceId), .name = name, .root_dir = root, .active = undefined };
+    errdefer gpa.free(name.text());
+    ws.* = .{ .id = try s.nextId(session.WorkspaceId), .name = name, .root_dir = root, .active = undefined };
     return ws;
 }
 
@@ -258,7 +259,7 @@ fn buildTab(s: *Session, saved: Tab, root: []const u8, out: *std.ArrayList(Resto
     errdefer gpa.destroy(t);
     const name = try ownName(gpa, saved.name, s.tab_name);
     errdefer gpa.free(name.text());
-    const id = s.nextId(session.TabId);
+    const id = try s.nextId(session.TabId);
     const first = out.items.len;
     const tree = try buildNode(s, &saved.layout, root, out);
     t.* = .{
@@ -278,7 +279,7 @@ fn buildNode(s: *Session, saved: *const Node, root: []const u8, out: *std.ArrayL
     switch (saved.*) {
         .pane => |p| {
             try out.ensureUnusedCapacity(gpa, 1);
-            const id = s.nextId(PaneId);
+            const id = try s.nextId(PaneId);
             out.appendAssumeCapacity(.{ .pane = id, .cwd = p.cwd, .root = root });
             n.* = .{ .pane = id };
         },

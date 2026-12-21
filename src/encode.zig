@@ -7,25 +7,27 @@ const std = @import("std");
 const vt = @import("ghostty-vt");
 const input = @import("input.zig");
 
-pub fn event(w: *std.Io.Writer, t: *const vt.Terminal, ev: input.Event) std.Io.Writer.Error!void {
+pub fn event(buf: []u8, t: *const vt.Terminal, ev: input.Event) std.Io.Writer.Error![3][]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
     switch (ev) {
         .key => |k| {
             var utf8: [4]u8 = undefined;
-            try vt.input.encodeKey(w, keyEvent(k, &utf8), keyOptions(t));
+            try vt.input.encodeKey(&w, keyEvent(k, &utf8), keyOptions(t));
         },
         .paste => |p| {
-            const parts = vt.input.encodePaste(p.data, .fromTerminal(t));
-            if (p.first) try w.writeAll(parts[0]);
-            try w.writeAll(parts[1]);
-            if (p.last) try w.writeAll(parts[2]);
+            var parts = vt.input.encodePaste(p.data, .fromTerminal(t));
+            if (!p.first) parts[0] = "";
+            if (!p.last) parts[2] = "";
+            return parts;
         },
-        .focus => |f| if (t.modes.get(.focus_event)) try vt.input.encodeFocus(w, switch (f) {
+        .focus => |f| if (t.modes.get(.focus_event)) try vt.input.encodeFocus(&w, switch (f) {
             .in => .gained,
             .out => .lost,
         }),
-        .unknown => |bytes| try w.writeAll(bytes),
+        .unknown => |bytes| return .{ "", bytes, "" },
         .mouse, .reply => {},
     }
+    return .{ "", w.buffered(), "" };
 }
 
 /// The pane terminal's key options. Alt is always alt: the outer
@@ -129,7 +131,8 @@ const Pane = struct {
     fn expect(p: *Pane, expected: []const u8, ev: input.Event) !void {
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
-        try event(&w, &p.t, ev);
+        var key_buf: [128]u8 = undefined;
+        for (try event(&key_buf, &p.t, ev)) |part| try w.writeAll(part);
         try testing.expectEqualStrings(expected, w.buffered());
     }
 };
@@ -277,7 +280,10 @@ test "every press decodes from either outer encoding and re-encodes as the pane 
         d.expire();
         var via_buf: [64]u8 = undefined;
         var w: std.Io.Writer = .fixed(&via_buf);
-        while (try d.next(gpa)) |ev| try event(&w, &pane.t, ev);
+        var key_buf: [128]u8 = undefined;
+        while (try d.next(gpa)) |ev| {
+            for (try event(&key_buf, &pane.t, ev)) |part| try w.writeAll(part);
+        }
         testing.expectEqualStrings(direct, w.buffered()) catch |e| {
             std.debug.print("press {any}\nouter bytes {any}\n", .{ press, outer_bytes });
             return e;
