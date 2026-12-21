@@ -112,6 +112,13 @@ pub const Menu = struct {
         return @min(m.items().len, @as(usize, @min(m.items().len + 2, rows)) -| 2);
     }
 
+    pub fn fit(m: *Menu, cols: u16, rows: u16) bool {
+        const shown = m.visible(rows);
+        if (cols < 4 or shown == 0) return false;
+        m.cursor = @min(m.cursor, shown - 1);
+        return true;
+    }
+
     /// Moves within the items a frame `rows` tall shows, so that `enter`
     /// never picks one the user cannot see.
     pub fn key(m: *Menu, k: input.Key, rows: u16) KeyOutcome {
@@ -205,6 +212,13 @@ test "keys move the cursor within the items, pick, and close" {
     try testing.expectEqual(KeyOutcome.close, m.key(.named(.escape, .{}), 24));
     try testing.expectEqual(KeyOutcome.close, m.key(.typed('q'), 24));
     try testing.expectEqual(KeyOutcome.none, m.key(.typed('x'), 24));
+}
+
+test "shrinking a menu moves Enter to the last visible item or closes the menu" {
+    var m: Menu = .{ .subject = pane(1), .x = 0, .y = 0, .cursor = 4 };
+    try testing.expect(m.fit(80, 4));
+    try testing.expectEqual(KeyOutcome{ .pick = 1 }, m.key(.named(.enter, .{}), 4));
+    try testing.expect(!m.fit(80, 2));
 }
 
 test "keys move only among the items a short frame shows" {

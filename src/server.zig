@@ -462,6 +462,7 @@ const Server = struct {
             .resize => |size| {
                 if (s.client != c) return;
                 c.size = sanitize(size);
+                if (c.mouse == .menu_open and !c.mouse.menu_open.fit(c.size.cols, c.size.rows)) c.mouse = .idle;
                 s.size = c.size;
                 try s.relayout(false);
                 try s.render();

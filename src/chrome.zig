@@ -269,10 +269,8 @@ pub fn hit(v: View, cols: u16, rows: u16, x: u16, y: u16) ?Hit {
         }
         var entries: Entries = .init(v, list, expanded);
         while (entries.next()) |e| {
-            if (y < e.y or y >= e.y + e.rows) continue;
-            const ws = v.workspaces[e.index];
-            const head = entryRows(ws, expanded) - agentRows(ws, expanded);
-            if (y - e.y >= head) return .{ .agent = ws.agents[y - e.y - head].pane };
+            if (y < e.y or y >= e.agent_y + e.agents.len) continue;
+            if (y >= e.agent_y) return .{ .agent = e.agents[y - e.agent_y].pane };
             return .{ .workspace = e.index };
         }
         return .none;
@@ -359,8 +357,15 @@ const Entries = struct {
     end: u16,
     index: usize,
     y: u16,
+    nav_agent: ?PaneId,
 
-    const Entry = struct { index: usize, y: u16, rows: u16 };
+    const Entry = struct {
+        index: usize,
+        y: u16,
+        branch: ?[]const u8,
+        agent_y: u16,
+        agents: []const Agent,
+    };
 
     fn init(v: View, list: List, expanded: bool) Entries {
         return .{
@@ -368,44 +373,51 @@ const Entries = struct {
             .expanded = expanded,
             .end = list.end,
             .index = firstShown(v, list.height(), expanded),
+            .nav_agent = if (v.mode == .navigate) v.mode.navigate.agent else null,
             .y = list.top,
         };
     }
 
     fn next(e: *Entries) ?Entry {
-        if (e.index >= e.workspaces.len) return null;
-        const rows = entryRows(e.workspaces[e.index], e.expanded);
-        if (e.y + rows > e.end) return null;
+        if (e.index >= e.workspaces.len or e.y == e.end) return null;
+        const ws = e.workspaces[e.index];
+        const room = e.end - e.y;
+        const min_rows: u16 = if (ws.agents.len > 0) 2 else 1;
+        const branch = if (e.expanded and room > min_rows) ws.branch else null;
+        const agent_y = e.y + 1 + @as(u16, @intFromBool(branch != null));
+        const count = if (e.expanded) @min(ws.agents.len, e.end - agent_y) else 0;
+        var start: usize = 0;
+        if (count > 0 and count < ws.agents.len) {
+            for (ws.agents, 0..) |a, i| {
+                const keep = if (e.nav_agent) |id| a.pane == id else a.focused;
+                if (keep) {
+                    start = (i + 1) -| count;
+                    break;
+                }
+            }
+        }
         defer {
             e.index += 1;
-            e.y += rows;
+            e.y = agent_y + @as(u16, @intCast(count));
         }
-        return .{ .index = e.index, .y = e.y, .rows = rows };
+        return .{ .index = e.index, .y = e.y, .branch = branch, .agent_y = agent_y, .agents = ws.agents[start..][0..count] };
     }
 };
 
-fn entryRows(ws: Workspace, expanded: bool) u16 {
-    return @as(u16, 1) + @intFromBool(expanded and ws.branch != null) + agentRows(ws, expanded);
+fn entryRows(ws: Workspace, expanded: bool) usize {
+    if (!expanded) return 1;
+    return 1 + ws.agents.len + @intFromBool(ws.branch != null);
 }
 
-/// The collapsed sidebar has no room for agent rows.
-fn agentRows(ws: Workspace, expanded: bool) u16 {
-    return if (expanded) @intCast(ws.agents.len) else 0;
-}
-
-/// The first workspace to draw so that the active one, and the navigate
-/// cursor when there is one, stay visible.
 fn firstShown(v: View, height: u16, expanded: bool) usize {
-    var keep: usize = 0;
-    for (v.workspaces, 0..) |ws, i| if (ws.active) {
-        keep = i;
-    };
-    if (v.mode == .navigate) keep = v.mode.navigate.workspace;
-    var first: usize = 0;
-    while (first < keep) : (first += 1) {
-        var used: usize = 0;
-        for (v.workspaces[first .. keep + 1]) |ws| used += entryRows(ws, expanded);
-        if (used <= height) break;
+    if (v.workspaces.len == 0) return 0;
+    var first = if (v.mode == .navigate) v.mode.navigate.workspace else for (v.workspaces, 0..) |ws, i| {
+        if (ws.active) break i;
+    } else 0;
+    var used = entryRows(v.workspaces[first], expanded);
+    while (first > 0) : (first -= 1) {
+        used += entryRows(v.workspaces[first - 1], expanded);
+        if (used > height) break;
     }
     return first;
 }
@@ -490,17 +502,15 @@ fn drawSidebar(f: *Frame, v: View, sidebar_width: u16) void {
             ms.fg_color = v.styles.marker;
             line[width - 2] = .{ .cp = cp, .style = ms };
         }
-        var y = e.y + 1;
-        if (ws.branch) |branch| {
-            const bl = f.rowMut(y)[0..width];
+        if (e.branch) |branch| {
+            const bl = f.rowMut(e.y + 1)[0..width];
             var bs = style;
             bs.fg_color = v.styles.branch;
             bs.flags.faint = !ws.active;
             for (bl) |*c| c.style = bs;
             fit(bl, 3, branch, bs);
-            y += 1;
         }
-        for (ws.agents, y..) |a, ay| {
+        for (e.agents, e.agent_y..) |a, ay| {
             const row = f.rowMut(ay)[0..width];
             const on = navAt(v, i, a.pane);
             const row_style = lineStyle(ws, on, &v.styles);
@@ -1427,6 +1437,25 @@ test "agent rows count toward the list, so the active workspace stays visible, a
     var mid = try render(80, 24, .{ .workspaces = &ws, .tabs = &tabs2, .sidebar_width = 20 });
     defer mid.deinit();
     try expectRow(&mid, 2, "   ● 2 a-very-lon…");
+}
+
+test "a tall workspace keeps its heading and windows agents around focus or navigation" {
+    const agents = [_]Agent{
+        .{ .label = "first", .state = .working, .pane = @fromBackingInt(1) },
+        .{ .label = "middle", .state = .working, .pane = @fromBackingInt(2) },
+        .{ .label = "last", .state = .working, .pane = @fromBackingInt(3), .focused = true },
+    };
+    const ws = [_]Workspace{.{ .name = "tall", .active = true, .branch = "main", .agents = &agents }};
+    var v: View = .{ .workspaces = &ws, .tabs = &tabs2 };
+    var s = try render(80, 4, v);
+    defer s.deinit();
+    try expectRow(&s, 1, " 1 tall");
+    try expectHit(v, &s, "last", .{ .agent = agents[2].pane });
+    v.mode = .{ .navigate = .{ .workspace = 0, .agent = agents[1].pane } };
+    var nav = try render(80, 4, v);
+    defer nav.deinit();
+    try expectHit(v, &nav, "middle", .{ .agent = agents[1].pane });
+    try testing.expectEqual(nav_mark, nav.at(0, 2).cp);
 }
 
 test "the collapsed sidebar shows no agent rows" {
