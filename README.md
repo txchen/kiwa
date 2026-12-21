@@ -7,22 +7,19 @@
   <a href="https://github.com/delip/declauded"><img src="https://raw.githubusercontent.com/delip/declauded/main/declauded.svg" alt="declauded"></a>
 </p>
 
-A terminal multiplexer with a workspace sidebar that shows what your AI agents are doing. They report it; Kiwa never reads the screen to guess. No configuration homework.
+Kiwa is a lightweight terminal multiplexer with a workspace sidebar, [OSC 7501 agent status](docs/usage.md#agent-status), and [native CLI pane control](#control-panes-from-the-cli). It runs inside your terminal on Linux and Apple silicon macOS.
 
-I built Kiwa because I liked Herdr's workspace sidebar more than I liked paying its CPU bill. Herdr works out what an AI agent is doing by scanning its pane's text on a timer. I wanted a multiplexer that does nothing while my panes are quiet. I'll leave the AI coding controls to tools like Paseo.
+I wanted Herdr's workspace sidebar without a background loop reading pane text. In Kiwa, programs report when they're working, blocked, or done. The sidebar shows those reports without guessing from the screen. Quiet panes need no polling.
 
-Then the agents learned to speak for themselves. pi and Claude Code now report whether they are working, waiting on you, or done, through [OSC 7501](docs/usage.md#agent-status), the Program Status Protocol. Kiwa listens, and shows each agent under its workspace in the sidebar. It does no work until a report arrives, so a quiet agent still costs nothing.
-
-Tmux is the performance benchmark, but I didn't want another configuration project just to get a comfortable workspace sidebar. Herdr got that part right. Zellij wasn't my answer either. Its 52.5 MB executable was a lot of multiplexer for someone who mostly wanted a column on the left.
-
-So Kiwa keeps the sidebar, shows what agents tell it, and does less.
+You can use the keyboard, mouse, or a script to create panes, send input, and read output. Kiwa is not an agent orchestrator: it doesn't assign work or decide what to run next.
 
 The name comes from the Japanese 際（きわ）, meaning "edge" or "boundary". A fitting name for the bit of UI I wanted on the left.
 
 ## Features
 
 - A persistent workspace sidebar, with tabs and split panes for each project.
-- [Agent status](docs/usage.md#agent-status) under each workspace, from pi, Claude Code, or any program that speaks OSC 7501: working, waiting on you, done, or failed. Click a row, or use `prefix w`, to jump to that agent's pane.
+- [Agent status](docs/usage.md#agent-status) under each workspace, from pi or any program that speaks OSC 7501: working, waiting on you, done, or failed. Click a row, or use `prefix w`, to jump to that agent's pane.
+- [CLI control](#control-panes-from-the-cli) for scripts and agents, even while detached.
 - Useful defaults. Install it, run `kiwa`, and start working. No config file required.
 - Keyboard navigation and mouse controls. Click to switch, drag to resize, right-click for actions.
 - Compact dividers or [individual pane frames](docs/configuration.md#pane-style). Zoomed tabs show `[Z]`.
@@ -32,55 +29,9 @@ The name comes from the Japanese 際（きわ）, meaning "edge" or "boundary". 
 - Scrollback, keyboard selection, and clipboard copy through OSC 52.
 - Directory and foreground-program tab names, Git branch display, and unread-output markers.
 
-Kiwa is written in Zig and uses Ghostty's `ghostty-vt` terminal engine. It works inside your existing terminal on Linux and Apple silicon macOS. It is not a terminal emulator app, and it does not drive your agents.
+Kiwa is written in Zig and uses Ghostty's `ghostty-vt` terminal engine.
 
-### Small binary, quiet idle panes
-
-Kiwa's column was **remeasured on October 9, 2026**, with ReleaseFast product code at `4566643` and five runs per scenario. The tmux, Zellij, and Herdr columns are a **snapshot from October 6, 2026**, taken on the same machine with tmux 3.7c, Zellij 0.45.1, and Herdr 0.9.3. Neither is a measurement of the latest commit.
-
-Executable and download sizes on Linux x86_64, in decimal MB:
-
-| Size | Kiwa | tmux | Zellij | Herdr |
-| --- | ---: | ---: | ---: | ---: |
-| Executable | 2.30 MB | 1.43 MB | 52.55 MB | 29.96 MB |
-| Executable + shared libraries beyond libc | 2.30 MB | 3.81 MB | 52.55 MB | 29.96 MB |
-| Download asset | 0.91 MB | Not measured | 18.73 MB | 29.96 MB |
-| Linking | Static | Dynamic | Static PIE | Static PIE |
-
-Tmux has the smaller executable. Kiwa's Linux binary includes its dependencies. Tmux's library total depends on the distribution and does not mean those libraries are unique to tmux. Kiwa and Zellij downloads are gzip archives; Herdr's is a bare executable.
-
-CPU below is the median percentage of **one core**, summed across server and client. Lower is better.
-
-| Scenario | Kiwa | tmux | Zellij | Herdr |
-| --- | ---: | ---: | ---: | ---: |
-| 1 idle pane | 0.000% | 0.000% | 0.059% | 0.272% |
-| 10 idle panes | 0.000% | 0.000% | 0.254% | 0.761% |
-| 60 Hz one-cell spinner | 0.271% | 0.544% | 3.868% | 2.186% |
-| 30 lines/s, 80 bytes each | 0.414% | 0.429% | 10.780% | 11.989% |
-| 10 hidden output panes, focused pane idle | 0.905% | 2.944% | 7.139% | 3.463% |
-| 10 idle panes, detached | 0.000% | 0.000% | 0.253% | 0.620% |
-| 10 hidden output panes, detached | 0.894% | 2.781% | 6.328% | 3.048% |
-
-Herdr's sidebar was the inspiration. Its idle CPU usage was the motivation. Agent status keeps Kiwa's idle numbers where they are: an end-to-end performance test checks that a quiet pane holding an agent record makes no server wakes.
-
-Memory is server RSS at the end of the sample, not peak memory. Client RSS is separate.
-
-| Memory | Kiwa | tmux | Zellij | Herdr |
-| --- | ---: | ---: | ---: | ---: |
-| Server, 1 idle pane | 2.3 MiB | 4.4 MiB | 77.5 MiB | 26.4 MiB |
-| Server, 10 idle panes | 3.9 MiB | 4.4 MiB | 149.8 MiB | 29.0 MiB |
-| Server, 10 hidden output panes + 1 idle | 10.4 MiB | 7.6 MiB | 170.9 MiB | 35.5 MiB |
-| Client, 1 idle pane | 1.2 MiB | 5.1 MiB | 21.4 MiB | 19.7 MiB |
-
-These ran on a four-core Intel N97, at 100×40, with a 6-second warmup and 12-second sample; Kiwa had five runs, the others three. Kiwa keeps its sidebar and tab row; tmux's status line is off. Kiwa's scrolling result uses an outer terminal with left and right margins. Without them, it measured 0.413% CPU. Both overlap tmux's measured range, so scrolling is a tie here, not a claimed win.
-
-The workloads have fixed output rates. They measure multiplexer overhead, not maximum throughput or input latency. Pane programs and the outer terminal emulator are excluded. This is a comparison of the tested configurations, not proof that one program is universally faster.
-
-[Full results, ranges, output bytes, caveats, and reproduction commands](docs/benchmarks.md).
-
-## How to use
-
-### Install and start
+## Install and start
 
 On Linux x86_64 or ARM64, or an Apple silicon Mac running macOS 13 or later:
 
@@ -93,7 +44,7 @@ The installer verifies the release checksum and puts `kiwa` in `~/.local/bin`. M
 
 Kiwa starts its background server if needed, then attaches. Click **+ new** in the sidebar to create a workspace, or use the shortcuts below. New workspaces ask for a directory. New tabs use the workspace directory; splits inherit the focused pane's directory.
 
-### Everyday keys
+## Everyday keys
 
 The default prefix is `Ctrl+b`. Release it, then press the next key. Press `Ctrl+b` twice to send it to the pane.
 
@@ -130,9 +81,39 @@ After upgrading, `kiwa kill-server` stops the old server **and its pane programs
 
 [Full usage guide](docs/usage.md) covers all shortcuts, agent status, workspace directories, mouse behavior, copy mode, session restore, and environment variables.
 
-### Agent status
+## Control panes from the CLI
 
-Nothing to configure. Run pi 1.1.0 or later, Claude Code 2.1.295 or later, or another program that reports through OSC 7501, directly in a Kiwa pane. A row appears under its workspace with the tab number and the program's name:
+Run `kiwa panes` to discover numeric IDs. It prints one JSON object per pane, including the workspace, tab, current directory, foreground program, focus, and reported agent status. `kiwa ls` is the human-readable overview.
+
+```sh
+kiwa panes
+p=$(kiwa new-workspace -n demo -c .)
+kiwa send-text "$p" 'git status'
+kiwa send-key "$p" enter
+kiwa capture "$p" -n 40
+side=$(kiwa split "$p" right -- cat)
+kiwa kill-pane "$side"
+```
+
+Inside a Kiwa pane, use its exported IDs explicitly. To open a tab in the same workspace and switch to it:
+
+```sh
+kiwa new-tab "$KIWA_WORKSPACE" -n editor --focus -- vim
+```
+
+Creation prints just the new pane ID and preserves focus and zoom unless you pass `--focus`. Text is pasted, not submitted. Input commands don't wait for the program to finish; capture is a snapshot. Commands work detached and never start a server.
+
+```sh
+ssh host kiwa panes
+ssh host kiwa capture 3 -n 40           # use a pane ID from that host
+printf %s 'hello' | ssh host kiwa send-text 3 --stdin
+```
+
+See `kiwa --help`, `kiwa panes --help`, or the [CLI guide](docs/usage.md#control-panes-from-the-cli) for flags, key names, output fields, and exit codes.
+
+## Agent status
+
+Run a program that reports through OSC 7501, such as pi 1.1.0 or later, directly in a Kiwa pane. No configuration is needed. A row appears under its workspace with the tab number and the program's name:
 
 | Icon | State |
 | --- | --- |
@@ -144,7 +125,7 @@ Nothing to configure. Run pi 1.1.0 or later, Claude Code 2.1.295 or later, or an
 
 Click the row, or press `prefix w`, move to it with `j`/`k`, and press Enter. A program inside tmux in a Kiwa pane does not show, because tmux does not pass the reports on.
 
-### Configure only what you want
+## Configure only what you want
 
 First startup creates a commented example at `~/.config/kiwa/config.toml`, or under `$XDG_CONFIG_HOME`. Omitted settings keep their built-in defaults.
 
@@ -165,6 +146,12 @@ kiwa reload-config    # apply without restarting pane programs
 Saving alone does not reload. Invalid configuration leaves live settings unchanged.
 
 [Complete configuration reference](docs/configuration.md) covers every setting, action, key syntax, and reload rule. `kiwa config guide` provides the reference for your installed version without network access.
+
+## Size and idle cost
+
+Kiwa **0.6.0** builds to **2.54 MB** as a stripped, static Linux x86_64 executable with Zig 0.17.1, Ghostty VT 1.1.0, and `ReleaseFast`. In a 10-second quiet-pane test on Linux the server recorded **zero context switches and zero CPU ticks**, with no output to the outer terminal.
+
+Run `mise exec -- zig build e2e-perf -Doptimize=ReleaseFast` to check idle behavior and output costs. [Historical comparisons with tmux, Zellij, and Herdr](docs/benchmarks.md) include the versions, workloads, and measurement limits.
 
 ## How to develop
 

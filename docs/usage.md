@@ -6,9 +6,11 @@
 
 ```sh
 kiwa              # attach, starting the server if needed
-kiwa ls           # print the workspaces and tabs
+kiwa ls           # print the workspaces and tabs for humans
+kiwa panes        # one JSON object per pane, including numeric IDs
+kiwa --help       # all commands; use kiwa COMMAND --help for details
 kiwa kill-server  # stop the server and its panes
-kiwa --version    # version and pinned Ghostty commit
+kiwa --version    # Kiwa version and pinned Ghostty release or commit
 kiwa --remote dev # attach to Kiwa on the SSH host dev
 ```
 
@@ -56,6 +58,67 @@ Directional pane focus remains available with `prefix h/j/k/l` or arrows.
 Cycling panes while zoomed keeps the newly focused pane zoomed. The tab row shows `[Z]` after a zoomed tab's name.
 
 Pane borders default to compact internal dividers. The optional [framed pane style](configuration.md#pane-style) gives each pane its own border.
+
+## Control panes from the CLI
+
+Use these commands from a script, another terminal, or a pane. They send
+one request to the running server; no attached client is needed. They
+never start a server. For a remote session, run the command on that host:
+`ssh host kiwa panes`, then e.g. `ssh host kiwa capture 3 -n 50`.
+
+| Command | Result |
+| --- | --- |
+| `kiwa panes` | Newline-delimited JSON in workspace, tab, then layout order. |
+| `kiwa send-text PANE [--] TEXT` or `kiwa send-text PANE --stdin` | Paste a single argument or all stdin (up to 8 MiB), silently. |
+| `kiwa send-key PANE KEY` | Send one key directly to the program, bypassing Kiwa bindings. |
+| `kiwa capture PANE [-n LINES]` | Print the viewport, or the last LINES physical rows of the active screen, including available scrollback. |
+| `kiwa new-workspace [-n NAME]` | Start a workspace in the caller's directory. |
+| `kiwa new-tab WORKSPACE [-n NAME]` | Add a tab in that workspace's root directory. |
+| `kiwa split PANE right\|down` | Split to the right or below, inheriting PANE's directory. |
+| `kiwa kill-pane PANE` | Hang up the pane immediately, without confirmation. The last pane stops the server. |
+
+**Discover targets.** Each JSON line contains numeric `workspace_id`,
+`tab_id`, and `pane_id`; display names `workspace` and `tab`; booleans
+`active` (in the active workspace and tab) and `focused` (session focus);
+and nullable strings `cwd`, `program`, `state`, `kind`, and `app`. The last
+three are [OSC 7501](#agent-status) data: state is `idle`, `working`,
+`done`, `blocked`, or `err`, and kind is `permission`, `question`, or
+`auth`. IDs are positive decimals, not sidebar positions. They are never
+reused by a running server. Rediscover them after a restart. Missing
+targets never fall back to focus.
+
+**Create.** All three creation commands accept
+`[-c DIR] [--focus] [-- COMMAND [ARG...]]` after the arguments above.
+They print only the new **pane ID** and a newline. Focus and zoom stay
+where they are unless you use `--focus`, which also unzooms a split's
+target tab. `-n` fixes the display name. `-c` overrides the directory;
+relative paths start at the CLI caller's directory. Without a command
+you get a shell. After `--`, Kiwa executes the program directly with the
+server's PATH and environment plus the pane variables below. Use
+`-- sh -c '...'` for shell syntax. Failed directory changes and failed
+execs leave the layout intact. A program that exits closes its pane.
+
+**Input and output.** `send-text` uses the pane's paste sanitization and
+bracketed paste mode. Empty input does nothing. It preserves trailing
+newlines from stdin and adds no Enter. Newlines may submit commands in
+programs without bracketed paste. Use `--` before option-like literal
+text. `send-key` accepts keys such as `enter`, `arrow_up`, and `ctrl+c`;
+see `kiwa send-key --help` for names and modifiers. Success means queued
+input, not completed work. Capture is plain UTF-8 with padding trimmed;
+it preserves row boundaries, scrolling, selection, and copy mode. Give
+`-n` a positive row count. Output must fit one frame (less than 16 MiB);
+oversize snapshots fail rather than truncate.
+
+```sh
+p=$(kiwa new-tab "$KIWA_WORKSPACE" -n checks -c .)
+kiwa send-text "$p" 'git status' && kiwa send-key "$p" enter
+kiwa capture "$p"
+```
+
+Exit codes: **0** success, **1** unavailable or incompatible server,
+missing or unknown target, full queue, spawn failure, or other operational
+error, **2** invalid syntax, arguments, key, or configuration. Diagnostics
+go to stderr. `kiwa COMMAND --help` works without a server.
 
 ## Remote hosts
 
@@ -161,11 +224,13 @@ Kiwa cannot read is renamed to `session.json.bad-<unix seconds>`, the reason
 goes to `server.log`, and the server starts fresh; Kiwa keeps the newest
 three such files.
 
-After you rebuild Kiwa, the running server still runs the old code. When
+Kiwa 0.6.0 uses **protocol v5**. Restart an older server before using the
+new controls. Save work first: `kiwa kill-server` stops all pane programs.
+After an upgrade, the running server still runs the old code. When
 the new `kiwa` speaks another protocol version, it says so and exits 1:
 
 ```text
-detached: version mismatch (server 3, client 4)
+detached: version mismatch (server 4, client 5)
 run kiwa kill-server to restart the server on this version; the layout is restored
 ```
 
@@ -237,7 +302,7 @@ kitty support in the outer terminal, a lone `esc` reaches the pane after
 
 ## Agent status
 
-Programs such as pi (1.1.0 and later) and Claude Code (2.1.295 and later)
+Programs such as pi (1.1.0 and later)
 report their own state through OSC 7501, the
 [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status).
 Kiwa answers the protocol's support query for every pane, so these programs
@@ -289,8 +354,15 @@ session and restored on restart.
 
 ## Environment
 
-`KIWA_SOCKET` overrides the socket path (default
-`$XDG_RUNTIME_DIR/kiwa/default.sock`, or `/tmp/kiwa-<uid>/default.sock`).
-`KIWA_STATE_DIR` overrides the state directory (default
-`$XDG_STATE_HOME/kiwa/default`, or `~/.local/state/kiwa/default`), which
-holds `server.log` and `session.json`.
+| Variable | Meaning |
+| --- | --- |
+| `KIWA_SOCKET` | Absolute socket path. Defaults to `$XDG_RUNTIME_DIR/kiwa/default.sock` or `/tmp/kiwa-<uid>/default.sock`. Set in each pane so nested CLI calls reach the same server. |
+| `KIWA` | The same socket path, set in pane children for compatibility. |
+| `KIWA_PANE` | This pane's numeric ID. |
+| `KIWA_TAB` | This pane's tab ID. |
+| `KIWA_WORKSPACE` | This pane's workspace ID. |
+| `KIWA_STATE_DIR` | Absolute directory for `server.log` and `session.json`. Defaults to `$XDG_STATE_HOME/kiwa/default` or `~/.local/state/kiwa/default`. |
+
+Every pane, including a restored shell, receives the socket paths and
+three IDs. None selects a target implicitly. For example,
+`kiwa split "$KIWA_PANE" down` explicitly splits the calling pane.
