@@ -11,7 +11,7 @@ Kiwa is a lightweight terminal multiplexer with a workspace sidebar, [OSC 7501 a
 
 I wanted Herdr's workspace sidebar without a background loop reading pane text. In Kiwa, programs report when they're working, blocked, or done. The sidebar shows those reports without guessing from the screen. Quiet panes need no polling.
 
-You can use the keyboard, mouse, or a script to create panes, send input, and read output. Kiwa is not an agent orchestrator: it doesn't assign work or decide what to run next.
+Kiwa leaves orchestration to you. Its CLI gives scripts, tools, and AI agents a small set of commands to create panes, send input, and read output by ID. You can use them to set up a development layout or send a change to several agents for parallel reviews and collect their replies.
 
 The name comes from the Japanese 際（きわ）, meaning "edge" or "boundary". A fitting name for the bit of UI I wanted on the left.
 
@@ -82,6 +82,8 @@ After upgrading, `kiwa kill-server` stops the old server **and its pane programs
 [Full usage guide](docs/usage.md) covers all shortcuts, agent status, workspace directories, mouse behavior, copy mode, session restore, and environment variables.
 
 ## Control panes from the CLI
+
+If you omit a target ID or give one Kiwa doesn't recognize, the command fails rather than acting on whatever has focus. New panes open without taking focus by default, and agents can report live status through OSC 7501 directly to Kiwa without a nested tmux session. An AI agent can learn the CLI from `kiwa --help` and `kiwa COMMAND --help` without an external skill.
 
 Run `kiwa panes` to discover numeric IDs. It prints one JSON object per pane, including the workspace, tab, current directory, foreground program, focus, and reported agent status. `kiwa ls` is the human-readable overview.
 
